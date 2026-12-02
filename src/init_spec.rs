@@ -417,19 +417,77 @@ fn is_eval_or_sandbox_path(rel_path: &str) -> bool {
         || low.starts_with("scripts/")
 }
 
+fn is_cli_or_migration_path(rel_path: &str) -> bool {
+    let low = rel_path.to_ascii_lowercase();
+    let stem = Path::new(&low)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(
+        stem,
+        "migrate"
+            | "migrator"
+            | "migration"
+            | "migrations"
+            | "seed"
+            | "seeds"
+            | "bootstrap"
+            | "admin-bootstrap"
+            | "aurora-role-bootstrap"
+            | "db-task"
+            | "db_task"
+            | "backfill"
+            | "cli"
+    ) || stem.starts_with("migrate-")
+        || stem.starts_with("migrate_")
+        || stem.ends_with("-bootstrap")
+        || stem.ends_with("_bootstrap")
+}
+
+fn to_snake_words(raw: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase()
+            && !cur.is_empty()
+            && cur.chars().last().is_some_and(|p| p.is_ascii_lowercase())
+        {
+            words.push(cur.to_ascii_lowercase());
+            cur.clear();
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        words.push(cur.to_ascii_lowercase());
+    }
+    words
+}
+
 fn file_stem_ident(rel_path: &str) -> String {
     let stem = Path::new(rel_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("app");
-    let cleaned = sanitize_ident(stem).to_ascii_lowercase();
+    let cleaned = to_snake_words(stem).join("_");
+    let cleaned = if cleaned.is_empty() {
+        "app".to_string()
+    } else {
+        cleaned
+    };
     if matches!(cleaned.as_str(), "index" | "mod" | "route" | "main" | "server" | "app") {
         if let Some(parent) = Path::new(rel_path)
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
         {
-            let p_clean = sanitize_ident(parent).to_ascii_lowercase();
+            let p_clean = to_snake_words(parent).join("_");
             if !p_clean.is_empty() && p_clean != "src" {
                 return format!("{p_clean}_{cleaned}");
             }
@@ -438,21 +496,150 @@ fn file_stem_ident(rel_path: &str) -> String {
     cleaned
 }
 
+fn truncate_words_to_budget(words: &[String], budget: usize) -> String {
+    let mut out = String::new();
+    for w in words {
+        if w.is_empty() {
+            continue;
+        }
+        let add_len = if out.is_empty() { w.len() } else { 1 + w.len() };
+        if out.len() + add_len <= budget {
+            if !out.is_empty() {
+                out.push('_');
+            }
+            out.push_str(w);
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() {
+        if let Some(first) = words.first() {
+            out = first.chars().take(budget).collect();
+        }
+    }
+    out
+}
+
+/// Build a concise, human-readable flow name (`<= 48` chars) that NEVER clips mid-word
+/// or truncates its semantic `_{suffix}` (`_db_write`, `_object_store`, `_payment`, etc.).
+fn build_flow_name(
+    stem: &str,
+    fn_name: &str,
+    suffix: &str,
+    used: &mut HashSet<String>,
+) -> String {
+    const MAX_LEN: usize = 48;
+    let stem_words = to_snake_words(stem);
+    let fn_words = if fn_name.is_empty()
+        || fn_name == "<module>"
+        || fn_name.starts_with("<anon")
+        || fn_name == "<sql>"
+    {
+        Vec::new()
+    } else {
+        to_snake_words(fn_name)
+    };
+
+    let is_generic_fn = fn_words.is_empty()
+        || (fn_words.len() == 1
+            && matches!(
+                fn_words[0].as_str(),
+                "run"
+                    | "execute"
+                    | "exec"
+                    | "query"
+                    | "call"
+                    | "write"
+                    | "save"
+                    | "handle"
+                    | "handler"
+                    | "post"
+                    | "put"
+                    | "patch"
+                    | "delete"
+                    | "get"
+                    | "process"
+            ));
+
+    let prefix_words: Vec<String> = if is_generic_fn {
+        stem_words
+    } else {
+        // If `fn_words` already covers >= 2 words (or >= 50%) of `stem_words`, avoid stuttering!
+        let stem_set: HashSet<&str> = stem_words.iter().map(String::as_str).collect();
+        let overlap = fn_words
+            .iter()
+            .filter(|w| stem_set.contains(w.as_str()))
+            .count();
+        if overlap >= 2 || (!stem_words.is_empty() && overlap * 2 >= stem_words.len()) {
+            fn_words
+        } else {
+            // Strip generic file-role suffixes (`repository`, `store`, `service`, `handler`, `index`) when combining
+            let mut combined: Vec<String> = stem_words
+                .into_iter()
+                .filter(|w| {
+                    !matches!(
+                        w.as_str(),
+                        "repository" | "repo" | "store" | "service" | "index"
+                    )
+                })
+                .collect();
+            for w in fn_words {
+                if combined.last().map(String::as_str) != Some(w.as_str()) {
+                    combined.push(w);
+                }
+            }
+            combined
+        }
+    };
+
+    let suffix_clean = sanitize_ident(suffix).to_ascii_lowercase();
+    let prefix_budget = MAX_LEN.saturating_sub(1 + suffix_clean.len()).max(6);
+    let prefix = truncate_words_to_budget(&prefix_words, prefix_budget);
+    let base = if prefix.is_empty() {
+        suffix_clean.clone()
+    } else if prefix.ends_with(&suffix_clean) {
+        prefix
+    } else {
+        format!("{prefix}_{suffix_clean}")
+    };
+
+    if used.insert(base.clone()) {
+        return base;
+    }
+
+    for n in 2..=99 {
+        let num_suf = format!("_{n}");
+        let p_budget = MAX_LEN
+            .saturating_sub(1 + suffix_clean.len() + num_suf.len())
+            .max(4);
+        let p = truncate_words_to_budget(&prefix_words, p_budget);
+        let candidate = if p.is_empty() {
+            format!("{suffix_clean}{num_suf}")
+        } else {
+            format!("{p}_{suffix_clean}{num_suf}")
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
 fn make_unique_flow_name(base: &str, used: &mut HashSet<String>) -> String {
-    let clean = sanitize_ident(base).to_ascii_lowercase();
+    let words = to_snake_words(base);
+    let clean = truncate_words_to_budget(&words, 48);
+    let clean = if clean.is_empty() {
+        "forge_flow".to_string()
+    } else {
+        clean
+    };
     if used.insert(clean.clone()) {
         return clean;
     }
     for n in 2..=99 {
         let suffix = format!("_{n}");
-        let mut candidate = clean.clone();
-        if candidate.len() + suffix.len() > 48 {
-            candidate.truncate(48 - suffix.len());
-            while candidate.ends_with('_') {
-                candidate.pop();
-            }
-        }
-        candidate.push_str(&suffix);
+        let p = truncate_words_to_budget(&words, 48 - suffix.len());
+        let candidate = format!("{p}{suffix}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -620,9 +807,41 @@ fn find_matching_chain_for_sink<'a>(sink: &SinkRecord, findings: &'a [Finding]) 
         .max_by_key(|f| f.call_chain.len())
 }
 
+fn finding_matches_sink_or_entrypoints(
+    f: &Finding,
+    sink_file: &str,
+    reachable_entrypoints: &[String],
+) -> bool {
+    if f.file == sink_file || f.call_chain.iter().any(|hop| hop.contains(sink_file)) {
+        return true;
+    }
+    reachable_entrypoints
+        .iter()
+        .any(|ep| ep.contains(&format!("({}:", f.file)))
+}
+
+fn sink_has_active_finding(sink: &SinkRecord, findings: &[Finding]) -> bool {
+    findings.iter().any(|f| {
+        matches!(
+            f.rule_id.as_str(),
+            "WEBHOOK_MISSING_IDEMPOTENCY"
+                | "AUTH_IDOR_WAYPOINT"
+                | "TOCTOU_RACE"
+                | "ASYNC_CHECK_AWAIT_WRITE_RACE"
+                | "ON_CONFLICT_BLIND_DUPLICATE"
+                | "SINK_BYPASS_PAYMENT"
+                | "SINK_BYPASS_ACTUATOR"
+                | "AI_PROMPT_TO_TOOL_TAINT"
+                | "LLM_OUTPUT_TO_SINK"
+                | "SSRF_UNVALIDATED_URL"
+        ) && finding_matches_sink_or_entrypoints(f, &sink.file, &sink.reachable_entrypoints)
+    })
+}
+
 fn enrich_guards_from_findings(
     base_guards: &mut Vec<String>,
     sink_file: &str,
+    reachable_entrypoints: &[String],
     findings: &[Finding],
 ) {
     let mut add = |g: &str| {
@@ -631,9 +850,7 @@ fn enrich_guards_from_findings(
         }
     };
     for f in findings {
-        let relevant = f.file == sink_file
-            || f.call_chain.iter().any(|hop| hop.contains(sink_file));
-        if !relevant {
+        if !finding_matches_sink_or_entrypoints(f, sink_file, reachable_entrypoints) {
             continue;
         }
         match f.rule_id.as_str() {
@@ -708,7 +925,7 @@ fn synthesize_ai_tool_flow(
     if tool.prompt_taint_risk {
         guards.push("prompt_injection_isolation".to_string());
     }
-    enrich_guards_from_findings(&mut guards, &tool.file, findings);
+    enrich_guards_from_findings(&mut guards, &tool.file, &[], findings);
 
     let mut comments = vec![format!(
         "AI/MCP Tool: {} ({}:{}) [{}]",
@@ -742,12 +959,35 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
         .iter()
         .filter(|s| !s.reachable_entrypoints.is_empty())
         .collect();
+    let reachable_subkinds: HashSet<SinkSubKind> = reachable_sinks
+        .iter()
+        .map(|s| SinkSubKind::classify(s))
+        .collect();
+    let distinct_unreachable_non_db: usize = report
+        .sinks
+        .iter()
+        .filter(|s| s.reachable_entrypoints.is_empty() && !is_eval_or_sandbox_path(&s.file))
+        .map(SinkSubKind::classify)
+        .filter(|sub| *sub != SinkSubKind::DbSql && !reachable_subkinds.contains(sub))
+        .collect::<HashSet<_>>()
+        .len();
+    let reserved_for_ai_and_subsystems =
+        report.ai_tools.len().min(2) + distinct_unreachable_non_db.min(2);
+    let reachable_budget = MAX_FLOWS
+        .saturating_sub(reserved_for_ai_and_subsystems)
+        .max(4);
+
     reachable_sinks.sort_by(|a, b| {
-        let a_is_migrate = a.function_name.eq_ignore_ascii_case("migrate");
-        let b_is_migrate = b.function_name.eq_ignore_ascii_case("migrate");
+        let a_is_migrate =
+            a.function_name.eq_ignore_ascii_case("migrate") || is_cli_or_migration_path(&a.file);
+        let b_is_migrate =
+            b.function_name.eq_ignore_ascii_case("migrate") || is_cli_or_migration_path(&b.file);
+        let a_finding = sink_has_active_finding(a, &report.findings);
+        let b_finding = sink_has_active_finding(b, &report.findings);
         a.verified_by_forge
             .cmp(&b.verified_by_forge)
             .then_with(|| a_is_migrate.cmp(&b_is_migrate))
+            .then_with(|| b_finding.cmp(&a_finding))
             .then_with(|| b.reachable_entrypoints.len().cmp(&a.reachable_entrypoints.len()))
             .then_with(|| SinkSubKind::classify(a).cmp(&SinkSubKind::classify(b)))
             .then_with(|| a.file.cmp(&b.file))
@@ -755,7 +995,7 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
     });
 
     for sink in reachable_sinks {
-        if flows.len() >= 6 {
+        if flows.len() >= reachable_budget {
             break;
         }
         let sub = SinkSubKind::classify(sink);
@@ -765,18 +1005,8 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
         }
         seen_subkinds.insert(sub);
 
-        let fn_clean = if sink.function_name == "<module>" || sink.function_name.starts_with("<anon") {
-            String::new()
-        } else {
-            sanitize_ident(&sink.function_name).to_ascii_lowercase()
-        };
         let stem = file_stem_ident(&sink.file);
-        let base_name = if fn_clean.is_empty() || fn_clean == stem {
-            format!("{stem}_{}", sub.suffix())
-        } else {
-            format!("{stem}_{fn_clean}_{}", sub.suffix())
-        };
-        let name = make_unique_flow_name(&base_name, &mut used_names);
+        let name = build_flow_name(&stem, &sink.function_name, sub.suffix(), &mut used_names);
 
         let matching_finding = find_matching_chain_for_sink(sink, &report.findings);
         let route = sink
@@ -839,7 +1069,12 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
 
         let (pname, pmin, pmax) = sub.default_param();
         let mut guards = sub.default_guards();
-        enrich_guards_from_findings(&mut guards, &sink.file, &report.findings);
+        enrich_guards_from_findings(
+            &mut guards,
+            &sink.file,
+            &sink.reachable_entrypoints,
+            &report.findings,
+        );
 
         flows.push(SynthesizedFlow {
             comments,
@@ -883,13 +1118,15 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
         }
 
         // First pass: pick 1 representative flow per uncovered SinkSubKind so every subsystem is represented
+        // (always preferring runtime services/workers over CLI migrator/seed/bootstrap files)
         let mut selected_keys: Vec<(String, SinkSubKind)> = Vec::new();
 
         let mut all_groups: Vec<((String, SinkSubKind), Vec<&SinkRecord>)> =
             grouped.into_iter().collect();
         all_groups.sort_by(|a, b| {
-            a.0 .1
-                .cmp(&b.0 .1)
+            is_cli_or_migration_path(&a.0 .0)
+                .cmp(&is_cli_or_migration_path(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
                 .then_with(|| b.1.len().cmp(&a.1.len()))
                 .then_with(|| a.0 .0.cmp(&b.0 .0))
         });
@@ -911,11 +1148,12 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
             }
         }
 
-        // Second pass: fill remaining slots up to MAX_FLOWS by highest sink density
+        // Second pass: fill remaining slots up to MAX_FLOWS preferring runtime services over CLI migrators
         let selected_set: HashSet<(String, SinkSubKind)> = selected_keys.into_iter().collect();
         all_groups.sort_by(|a, b| {
-            b.1.len()
-                .cmp(&a.1.len())
+            is_cli_or_migration_path(&a.0 .0)
+                .cmp(&is_cli_or_migration_path(&b.0 .0))
+                .then_with(|| b.1.len().cmp(&a.1.len()))
                 .then_with(|| a.0 .1.cmp(&b.0 .1))
                 .then_with(|| a.0 .0.cmp(&b.0 .0))
         });
@@ -971,11 +1209,10 @@ fn push_grouped_sink_flow(
         return;
     };
     let stem = file_stem_ident(file);
-    let base_name = format!("{stem}_{}", sub.suffix());
-    let name = make_unique_flow_name(&base_name, used_names);
+    let name = build_flow_name(&stem, "", sub.suffix(), used_names);
     let (pname, pmin, pmax) = sub.default_param();
     let mut guards = sub.default_guards();
-    enrich_guards_from_findings(&mut guards, file, findings);
+    enrich_guards_from_findings(&mut guards, file, &[], findings);
 
     let site_note = if members.len() > 1 {
         format!(" [{} call sites in {}]", members.len(), file)

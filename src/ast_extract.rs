@@ -1413,6 +1413,8 @@ fn inspect_ast_node(
                 imports_joined,
                 source,
                 catalog,
+                const_ctx,
+                current_fn_name,
             )
             .is_some()
         {
@@ -1493,6 +1495,8 @@ fn inspect_ast_node(
         imports_joined,
         source,
         catalog,
+        const_ctx,
+        current_fn_name,
     );
 
     // Classic injections & dynamic escape checks (AST-verified, zero comment noise)
@@ -2104,6 +2108,8 @@ fn classify_sink_call(
     imports_joined: &str,
     source: &str,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
 ) -> Option<MatchedSink> {
     let clow = callee.to_ascii_lowercase();
 
@@ -2135,31 +2141,46 @@ fn classify_sink_call(
         || clow.ends_with("client.query")
         || clow.ends_with("tx.query");
     if is_pg_query {
-        let up = first_arg_text.to_ascii_uppercase();
-        let is_mutation_sql = up.contains("INSERT ")
-            || up.contains("UPDATE ")
-            || up.contains("DELETE ")
-            || up.contains("DROP ")
-            || up.contains("ALTER ")
-            || up.contains("TRUNCATE ")
-            || up.contains("CREATE TABLE")
-            || !is_first_arg_literal;
-        let is_trivial_read = up.contains("SELECT 1")
-            || (up.contains("SELECT ")
-                && !up.contains("INSERT ")
-                && !up.contains("UPDATE ")
-                && !up.contains("DELETE ")
-                && is_first_arg_literal);
-        if is_mutation_sql && !is_trivial_read {
-            return Some(MatchedSink {
-                rule_id: "SINK_DB_ORM_MUTATION".to_string(),
-                category: SinkCategory::DbMutation,
-                domain: DomainPack::WebAuthSupabase,
-                severity: Severity::High,
-                is_upsert_only: up.contains("ON CONFLICT"),
-            });
+        let arg_trimmed = first_arg_text.trim();
+        let resolved_const_sql = if !is_first_arg_literal && is_simple_ident(arg_trimmed) {
+            const_ctx.const_string_values.get(arg_trimmed).map(String::as_str)
+        } else {
+            None
+        };
+        let effective_sql = resolved_const_sql.unwrap_or(arg_trimmed);
+        let unquoted_sql = unquote_js_string_literal(effective_sql);
+        let has_known_sql_text = is_first_arg_literal || resolved_const_sql.is_some();
+        let up = unquoted_sql.to_ascii_uppercase();
+
+        if has_known_sql_text {
+            if is_read_only_sql_text(&unquoted_sql) {
+                return None;
+            }
+            let is_mutation_sql = contains_sql_write_keyword(&up)
+                || has_mutating_sql_rpc_call(&unquoted_sql.to_ascii_lowercase());
+            if is_mutation_sql {
+                return Some(MatchedSink {
+                    rule_id: "SINK_DB_ORM_MUTATION".to_string(),
+                    category: SinkCategory::DbMutation,
+                    domain: DomainPack::WebAuthSupabase,
+                    severity: Severity::High,
+                    is_upsert_only: up.contains("ON CONFLICT"),
+                });
+            }
+            return None;
         }
-        return None;
+
+        // Opaque SQL variable/imported constant: exclude clearly read-only queries (`load*`, `read*`, `list*`, `find*` without `ForUpdate`)
+        if is_read_only_sql_ident_and_fn(arg_trimmed, current_fn_name) {
+            return None;
+        }
+        return Some(MatchedSink {
+            rule_id: "SINK_DB_ORM_MUTATION".to_string(),
+            category: SinkCategory::DbMutation,
+            domain: DomainPack::WebAuthSupabase,
+            severity: Severity::High,
+            is_upsert_only: up.contains("ON CONFLICT"),
+        });
     }
 
     // S3 / SigV4 object storage mutations (`putObject`, `deleteObject`, `s3-sigv4` PUT/DELETE)
@@ -2581,6 +2602,8 @@ fn check_injection_call(
 struct FileConstContext {
     /// File-local `const` identifiers initialized strictly to string literals or string-literal arrays.
     const_string_idents: HashSet<String>,
+    /// File-local `const` string literal values (unquoted) for resolving `client.query(MY_SQL)`.
+    const_string_values: HashMap<String, String>,
     /// Private (non-exported, non-escaped) file-local helper parameters whose EVERY call site passes a compile-time string literal.
     const_helper_params: HashMap<String, HashSet<String>>,
 }
@@ -2643,7 +2666,12 @@ fn collect_file_const_context(root: Node<'_>, bytes: &[u8], lang: Language) -> F
     }
 
     // Pass 1: Collect `const` string literals & static string-literal arrays (`const cols = ['a', 'b'] as const`)
-    collect_const_string_idents(root, bytes, &mut ctx.const_string_idents);
+    collect_const_string_idents(
+        root,
+        bytes,
+        &mut ctx.const_string_idents,
+        &mut ctx.const_string_values,
+    );
 
     // Pass 2: Collect private (non-exported) file-local function declarations
     let mut helper_params: HashMap<String, Vec<String>> = HashMap::new();
@@ -2697,7 +2725,24 @@ fn collect_file_const_context(root: Node<'_>, bytes: &[u8], lang: Language) -> F
     ctx
 }
 
-fn collect_const_string_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
+fn unquote_js_string_literal(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('`') && t.ends_with('`')))
+    {
+        return t[1..t.len() - 1].to_string();
+    }
+    t.to_string()
+}
+
+fn collect_const_string_idents(
+    node: Node<'_>,
+    bytes: &[u8],
+    out: &mut HashSet<String>,
+    values: &mut HashMap<String, String>,
+) {
     if node.kind() == "lexical_declaration" && node_text(node, bytes).trim_start().starts_with("const") {
         let mut cur = node.walk();
         for ch in node.named_children(&mut cur) {
@@ -2705,11 +2750,18 @@ fn collect_const_string_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<S
                 if let (Some(name_n), Some(val_n)) =
                     (ch.child_by_field_name("name"), ch.child_by_field_name("value"))
                 {
-                    if name_n.kind() == "identifier"
-                        && (is_static_string_node(val_n, bytes)
-                            || is_static_string_array_node(val_n, bytes))
-                    {
-                        out.insert(node_text(name_n, bytes).to_string());
+                    if name_n.kind() == "identifier" {
+                        let ident = node_text(name_n, bytes).to_string();
+                        if is_static_string_node(val_n, bytes) {
+                            let unwrapped = unwrap_ts_const_expr(val_n);
+                            values.insert(
+                                ident.clone(),
+                                unquote_js_string_literal(node_text(unwrapped, bytes)),
+                            );
+                            out.insert(ident);
+                        } else if is_static_string_array_node(val_n, bytes) {
+                            out.insert(ident);
+                        }
                     }
                 }
             }
@@ -2717,8 +2769,274 @@ fn collect_const_string_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<S
     }
     let mut cur = node.walk();
     for ch in node.children(&mut cur) {
-        collect_const_string_idents(ch, bytes, out);
+        collect_const_string_idents(ch, bytes, out, values);
     }
+}
+
+fn contains_sql_write_keyword(sql_upper: &str) -> bool {
+    let normalized: String = sql_upper
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let padded = format!(" {normalized} ");
+    padded.contains(" INSERT ")
+        || padded.contains(" UPDATE ")
+        || padded.contains(" DELETE ")
+        || padded.contains(" DROP ")
+        || padded.contains(" ALTER ")
+        || padded.contains(" TRUNCATE ")
+        || padded.contains(" CREATE ")
+        || padded.contains(" MERGE ")
+        || padded.contains(" COPY ")
+        || padded.contains(" GRANT ")
+        || padded.contains(" REVOKE ")
+        || padded.contains(" FOR UPDATE ")
+        || padded.contains(" FOR NO KEY UPDATE ")
+        || padded.contains(" CALL ")
+}
+
+fn has_mutating_sql_rpc_call(sql_lower: &str) -> bool {
+    const MUTATING_RPC_HINTS: &[&str] = &[
+        "record_",
+        "insert_",
+        "update_",
+        "delete_",
+        "create_",
+        "save_",
+        "write_",
+        "append_",
+        "upsert",
+        "admit",
+        "revoke",
+        "archive",
+        "mutate",
+        "mutation",
+        "consume",
+        "claim",
+        "enqueue",
+        "reconcile",
+        "complete",
+        "finalize",
+        "commit",
+        "set_",
+        "grant",
+        "rotate",
+        "expire",
+        "cancel",
+        "refund",
+        "charge",
+        "debit",
+        "credit",
+        "transfer",
+        "hold",
+        "release",
+        "accept",
+        "reject",
+        "suspend",
+        "reactivate",
+        "mark_",
+        "apply_",
+        "purge",
+        "cleanup",
+        "reset",
+        "destroy",
+        "remove",
+        "lock",
+        "unlock",
+        "acquire",
+        "issue",
+        "redeem",
+        "register",
+        "provision",
+        "open_",
+        "close_",
+        "start_",
+        "finish_",
+        "fail_",
+        "retry_",
+    ];
+    let bytes = sql_lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' && i > 0 {
+            let mut start = i;
+            while start > 0 {
+                let b = bytes[start - 1];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start < i {
+                let fn_ident = &sql_lower[start..i];
+                let short = fn_ident.rsplit('.').next().unwrap_or(fn_ident);
+                // Ignore PostgreSQL built-in catalog/lock/stat helpers (`pg_advisory_unlock`, `pg_stat_*`, etc.)
+                if !short.starts_with("pg_")
+                    && MUTATING_RPC_HINTS.iter().any(|h| short.contains(h))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_read_only_sql_text(raw_sql: &str) -> bool {
+    let unquoted = unquote_js_string_literal(raw_sql);
+    let collapsed: String = unquoted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let up = collapsed.to_ascii_uppercase();
+    let low = collapsed.to_ascii_lowercase();
+    let starts_with_read = up.starts_with("SELECT ")
+        || up == "SELECT"
+        || up.starts_with("WITH ")
+        || up.starts_with("EXPLAIN ")
+        || up.starts_with("SHOW ");
+    if !starts_with_read {
+        return false;
+    }
+    !contains_sql_write_keyword(&up) && !has_mutating_sql_rpc_call(&low)
+}
+
+fn split_ident_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in ident.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !cur.is_empty() && cur.chars().last().is_some_and(|p| p.is_ascii_lowercase()) {
+            words.push(cur.to_ascii_lowercase());
+            cur.clear();
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        words.push(cur.to_ascii_lowercase());
+    }
+    words
+}
+
+fn is_read_only_sql_ident_and_fn(sql_ident: &str, fn_name: &str) -> bool {
+    let trimmed = sql_ident.trim();
+    if !is_simple_ident(trimmed) {
+        return false;
+    }
+    let mut all_words = split_ident_words(trimmed);
+    all_words.extend(split_ident_words(fn_name));
+
+    const WRITE_OR_LOCK_WORDS: &[&str] = &[
+        "insert",
+        "update",
+        "delete",
+        "upsert",
+        "create",
+        "save",
+        "write",
+        "append",
+        "commit",
+        "begin",
+        "rollback",
+        "set",
+        "lock",
+        "admit",
+        "revoke",
+        "archive",
+        "move",
+        "mutate",
+        "mutation",
+        "consume",
+        "claim",
+        "record",
+        "enqueue",
+        "grant",
+        "drop",
+        "alter",
+        "migrate",
+        "seed",
+        "bootstrap",
+        "cleanup",
+        "purge",
+        "expire",
+        "cancel",
+        "refund",
+        "charge",
+        "transfer",
+        "debit",
+        "credit",
+        "hold",
+        "release",
+        "rotate",
+        "reset",
+        "destroy",
+        "remove",
+        "clear",
+        "reconcile",
+        "suspend",
+        "reactivate",
+        "accept",
+        "reject",
+        "issue",
+        "redeem",
+        "register",
+        "provision",
+        "open",
+        "close",
+        "finish",
+        "complete",
+        "mark",
+        "apply",
+        "exec",
+        "run",
+    ];
+    if all_words
+        .iter()
+        .any(|w| WRITE_OR_LOCK_WORDS.iter().any(|&ww| w == ww))
+    {
+        return false;
+    }
+
+    const READ_WORDS: &[&str] = &[
+        "read",
+        "load",
+        "list",
+        "get",
+        "find",
+        "fetch",
+        "lookup",
+        "select",
+        "probe",
+        "inspect",
+        "count",
+        "exists",
+        "resolve",
+        "search",
+        "describe",
+        "show",
+        "snapshot",
+        "facts",
+        "check",
+        "verify",
+        "discover",
+    ];
+    all_words
+        .iter()
+        .any(|w| READ_WORDS.iter().any(|&rw| w == rw))
 }
 
 fn collect_private_helper_decls(
@@ -2856,7 +3174,9 @@ fn is_cleanup_or_rollback_call(callee: &str, args_text: &str) -> bool {
     {
         return true;
     }
-    alow.contains("rollback") || alow.contains("savepoint")
+    alow.contains("rollback")
+        || alow.contains("savepoint")
+        || alow.contains("advisory_unlock")
 }
 
 fn is_all_caps_const_ident(expr: &str) -> bool {
