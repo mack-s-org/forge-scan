@@ -621,6 +621,9 @@ fn enrich_guards_from_findings(
         }
         match f.rule_id.as_str() {
             "TOCTOU_RACE" => add("atomic_tx_lock"),
+            "ASYNC_CHECK_AWAIT_WRITE_RACE" => add("serialized_inflight_lock"),
+            "ON_CONFLICT_BLIND_DUPLICATE" => add("atomic_idempotency_flag"),
+            "LLM_UNBOUNDED_PROMPT_PAYLOAD" => add("bounded_prompt_length"),
             "WEBHOOK_MISSING_IDEMPOTENCY" => add("idempotent_tx_id"),
             "SSRF_UNVALIDATED_URL" => add("ssrf_host_allowlist"),
             "LLM_UNVALIDATED_STRUCTURED_OUTPUT" => add("strict_json_schema"),

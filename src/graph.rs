@@ -655,6 +655,185 @@ pub fn build_and_analyze_graph(
     let collapsed_ep_findings = collapse_subsumed_entrypoint_findings(ep_findings);
     graph_findings.extend(collapsed_ep_findings);
 
+    // 2e. Async Check -> Slow-Await -> Write Race (with caller lock check + sibling consistency amplifier)
+    for (node_id, nref) in nodes.iter().enumerate() {
+        let fa = &analyses[nref.file_idx];
+        let f = &fa.functions[nref.fn_idx];
+        let Some(ref caw) = f.reliability.check_await_write else {
+            continue;
+        };
+        if f.has_forge_wrapper
+            || fa.is_isolated_relay
+            || has_enclosing_inflight_lock(node_id, &rev, &nodes, analyses)
+        {
+            continue;
+        }
+
+        let (rev_eps, any_path_forge) = trace_back_to_entrypoints(node_id, &rev, &nodes, analyses);
+        if any_path_forge {
+            continue;
+        }
+        let locked_siblings: Vec<&str> = fa
+            .functions
+            .iter()
+            .filter(|sib| {
+                sib.name != f.name
+                    && sib.name != "<module>"
+                    && !sib.name.starts_with("<anon")
+                    && sib.reliability.has_inflight_lock
+            })
+            .map(|sib| sib.name.as_str())
+            .collect();
+
+        let reachable_from_ep = !rev_eps.is_empty() || !f.entrypoints.is_empty();
+        if !reachable_from_ep && locked_siblings.is_empty() {
+            continue;
+        }
+
+        let key = (
+            "ASYNC_CHECK_AWAIT_WRITE_RACE".to_string(),
+            fa.rel_path.clone(),
+            caw.write_line,
+        );
+        if seen_rule_keys.insert(key) {
+            let source = sources_by_path
+                .get(&fa.rel_path)
+                .map(String::as_str)
+                .unwrap_or("");
+            let (matched_code, snippet) = extract_snippet(source, caw.write_line);
+            let mut chain = rev_eps
+                .first()
+                .map(|(_, c)| format_chain(c, &nodes))
+                .unwrap_or_else(|| {
+                    vec![format!("{} ({}:{})", f.name, fa.rel_path, f.start_line)]
+                });
+            chain.push(format!("{} ({}:{})", caw.write_desc, fa.rel_path, caw.write_line));
+
+            let severity = if reachable_from_ep && locked_siblings.len() >= 2 {
+                Severity::Critical
+            } else {
+                Severity::High
+            };
+            let sibling_note = if locked_siblings.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Sibling method(s) [{}] in `{}` serialize mutations with an in-flight/DB lock, while `{}` skips it.",
+                    locked_siblings.join(", "),
+                    fa.rel_path,
+                    f.name
+                )
+            };
+
+            graph_findings.push(Finding {
+                rule_id: "ASYNC_CHECK_AWAIT_WRITE_RACE".to_string(),
+                title: format!(
+                    "Async Check → Slow-Await → Write race in `{}` without in-flight or DB lock",
+                    f.name
+                ),
+                severity,
+                domain: DomainPack::CommerceLedger,
+                file: fa.rel_path.clone(),
+                line: caw.write_line,
+                matched_code,
+                snippet,
+                attack_vector: format!(
+                    "Two concurrent requests pass the existence check after `{}`, both yield across slow I/O (`{}`), and both proceed to `{}` — causing duplicate side effects, double-sends, or double-writes.",
+                    caw.read_desc, caw.slow_await_desc, caw.write_desc
+                ),
+                rationale: format!(
+                    "Function `{}` performs Check (`{}`) -> Slow-Await (`{}`) -> Write (`{}`) with no enclosing in-flight Map lock, `SELECT ... FOR UPDATE`, or `pg_advisory_xact_lock`.{sibling_note}",
+                    f.name, caw.read_desc, caw.slow_await_desc, caw.write_desc
+                ),
+                remediation: "Serialize per-key execution with an in-flight lock or Postgres advisory lock (`pg_advisory_xact_lock`), return `inserted: boolean` from `ON CONFLICT DO NOTHING`, and verify live with `forge-scan fuzz --workers 20`.".to_string(),
+                call_chain: chain,
+                sink_category: Some(SinkCategory::DbMutation),
+                loopback_only: false,
+            });
+        }
+    }
+
+    // 2f. Unmapped Token/Signature Verifier Error Leaking into HTTP 500
+    for (node_id, nref) in nodes.iter().enumerate() {
+        let fa = &analyses[nref.file_idx];
+        let f = &fa.functions[nref.fn_idx];
+        let Some(ref catch_info) = f.reliability.catch_500 else {
+            continue;
+        };
+        let is_http_handler = f.entrypoints.contains(&EntrypointKind::HttpRoute)
+            || f.name.to_ascii_lowercase().starts_with("handle")
+            || f.params
+                .iter()
+                .any(|p| matches!(p.name.as_str(), "req" | "request" | "res" | "response"));
+        if !is_http_handler {
+            continue;
+        }
+
+        let reachable_verifiers = find_reachable_untyped_verify_throws(node_id, &fwd, &nodes, analyses);
+        for (v_node, chain_ids, prefixes) in reachable_verifiers {
+            let unmapped: Vec<&String> = prefixes
+                .iter()
+                .filter(|p| !catch_info.catch_text_lower.contains(p.as_str()))
+                .collect();
+            if unmapped.is_empty() {
+                continue;
+            }
+            let v_ref = &nodes[v_node];
+            let v_fn = &analyses[v_ref.file_idx].functions[v_ref.fn_idx];
+            let key = (
+                "VERIFY_ERROR_UNMAPPED_500".to_string(),
+                fa.rel_path.clone(),
+                catch_info.catch_line,
+            );
+            if seen_rule_keys.insert(key) {
+                let source = sources_by_path
+                    .get(&fa.rel_path)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let (matched_code, snippet) = extract_snippet(source, catch_info.catch_line);
+                let chain = format_chain(&chain_ids, &nodes);
+                let unmapped_list: Vec<&str> = unmapped.iter().map(|s| s.as_str()).collect();
+                graph_findings.push(Finding {
+                    rule_id: "VERIFY_ERROR_UNMAPPED_500".to_string(),
+                    title: format!(
+                        "Untyped token-verification error from `{}` falls into HTTP 500 in `{}`",
+                        v_fn.name, f.name
+                    ),
+                    severity: Severity::High,
+                    domain: DomainPack::WebAuthSupabase,
+                    file: fa.rel_path.clone(),
+                    line: catch_info.catch_line,
+                    matched_code,
+                    snippet,
+                    attack_vector: format!(
+                        "A malformed or tampered client token causes `{}` to throw an untyped error (`{}`), which bypasses `{}`'s 400/401 error mappers and triggers HTTP 500 alerts / retry storms.",
+                        v_fn.name,
+                        unmapped_list.join(", "),
+                        f.name
+                    ),
+                    rationale: format!(
+                        "Route `{}` catches errors and defaults to HTTP 500, but never maps `{}` thrown by reachable verifier `{}` ({}:{}) to 400/401.",
+                        f.name,
+                        unmapped_list.join(", "),
+                        v_fn.name,
+                        v_ref.file_path,
+                        v_ref.start_line
+                    ),
+                    remediation: format!(
+                        "Throw a typed `BadRequest`/`Unauthorized` error from `{}` or explicitly map `{}` to HTTP 400/401 in `{}`'s `catch` block.",
+                        v_fn.name,
+                        unmapped_list.join(", "),
+                        f.name
+                    ),
+                    call_chain: chain,
+                    sink_category: None,
+                    loopback_only: false,
+                });
+                break;
+            }
+        }
+    }
+
     // 3. Compute exact Verified Sink Coverage %
     let total_critical_sinks = sinks.len();
     let verified_sinks = sinks.iter().filter(|s| s.verified_by_forge).count();
@@ -921,4 +1100,68 @@ fn format_chain(ids: &[usize], nodes: &[FnNodeRef]) -> Vec<String> {
             format!("{} ({}:{})", n.fn_name, n.file_path, n.start_line)
         })
         .collect()
+}
+
+fn has_enclosing_inflight_lock(
+    start_node: usize,
+    rev: &[Vec<usize>],
+    nodes: &[FnNodeRef],
+    analyses: &[FileAnalysis],
+) -> bool {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    visited.insert(start_node);
+    for &caller in &rev[start_node] {
+        if visited.insert(caller) {
+            queue.push_back((caller, 1));
+        }
+    }
+    while let Some((curr, depth)) = queue.pop_front() {
+        let nref = &nodes[curr];
+        let f = &analyses[nref.file_idx].functions[nref.fn_idx];
+        if f.reliability.has_inflight_lock {
+            return true;
+        }
+        if depth >= 3 {
+            continue;
+        }
+        for &caller in &rev[curr] {
+            if visited.insert(caller) {
+                queue.push_back((caller, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn find_reachable_untyped_verify_throws(
+    start_node: usize,
+    fwd: &[Vec<usize>],
+    nodes: &[FnNodeRef],
+    analyses: &[FileAnalysis],
+) -> Vec<(usize, Vec<usize>, Vec<String>)> {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut queue: VecDeque<(usize, Vec<usize>)> = VecDeque::new();
+    visited.insert(start_node);
+    queue.push_back((start_node, vec![start_node]));
+    let mut out = Vec::new();
+
+    while let Some((curr, path)) = queue.pop_front() {
+        let nref = &nodes[curr];
+        let f = &analyses[nref.file_idx].functions[nref.fn_idx];
+        if let Some(ref vt) = f.reliability.untyped_verify_throw {
+            out.push((curr, path.clone(), vt.error_prefixes.clone()));
+        }
+        if path.len() >= 8 {
+            continue;
+        }
+        for &callee in &fwd[curr] {
+            if visited.insert(callee) {
+                let mut next_path = path.clone();
+                next_path.push(callee);
+                queue.push_back((callee, next_path));
+            }
+        }
+    }
+    out
 }

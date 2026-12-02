@@ -58,6 +58,7 @@ pub struct FunctionInfo {
     pub has_external_untrusted_input: bool,
     pub is_read_only_http_get: bool,
     pub is_auth_or_health_route: bool,
+    pub reliability: crate::reliability::FunctionReliabilityMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -174,9 +175,19 @@ pub fn analyze_code_file(
         functions.push(module_fn);
     }
 
-    // File-level CORS wildcard + credentials check
+    // File-level CORS wildcard + credentials check & reliability timeout checks
     check_cors_wildcard_credentials(root, bytes, source, rel_path, &mut local_findings);
     let loopback_bind_host = detect_file_loopback_binding(root, bytes, lang);
+    crate::reliability::analyze_file_reliability(
+        root,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        is_client_component,
+        loopback_bind_host.as_deref(),
+        &mut local_findings,
+    );
 
     Some(FileAnalysis {
         rel_path: rel_path.to_string(),
@@ -835,6 +846,21 @@ fn analyze_function_node(
         local_findings,
     );
 
+    // Check reliability patterns (Check -> Slow-Await -> Write, ON CONFLICT blind dup, unbounded LLM prompt, verify throws)
+    let reliability = crate::reliability::analyze_function_reliability(
+        fn_node,
+        &name,
+        body_text,
+        &calls,
+        has_tx_lock,
+        has_forge_wrapper,
+        source,
+        rel_path,
+        lang,
+        bytes,
+        local_findings,
+    );
+
     // Check missing HTTP timeout inside function (server-side only)
     if !is_client_component {
         check_missing_http_timeouts(&calls, body_text, source, rel_path, lang, local_findings);
@@ -860,6 +886,7 @@ fn analyze_function_node(
         has_external_untrusted_input,
         is_read_only_http_get,
         is_auth_or_health_route,
+        reliability,
     }
 }
 
@@ -977,6 +1004,7 @@ fn extract_module_scope(
         has_external_untrusted_input: false,
         is_read_only_http_get: false,
         is_auth_or_health_route: false,
+        reliability: Default::default(),
     }
 }
 
