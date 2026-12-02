@@ -14,6 +14,13 @@ struct FnNodeRef {
     start_line: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WorkspacePackage {
+    pub dir: String,
+    pub exports: HashMap<String, String>,
+    pub main_entry: Option<String>,
+}
+
 pub struct GraphOutput {
     pub coverage: CoverageMetrics,
     pub sinks: Vec<SinkRecord>,
@@ -25,6 +32,7 @@ pub fn build_and_analyze_graph(
     analyses: &[FileAnalysis],
     sources_by_path: &HashMap<String, String>,
     extra_sinks: Vec<SinkRecord>,
+    workspace_pkgs: &HashMap<String, WorkspacePackage>,
 ) -> GraphOutput {
     let mut nodes: Vec<FnNodeRef> = Vec::new();
     let mut by_file_and_name: HashMap<(usize, String), usize> = HashMap::new();
@@ -53,8 +61,9 @@ pub fn build_and_analyze_graph(
         }
     }
 
-    // Resolve direct relative imports per file so cross-file links stay exact in large monorepos
-    let imported_files = build_imported_files_map(analyses);
+    // Resolve relative + workspace package imports and barrel re-exports per file
+    // so cross-file links stay exact across large monorepos (`apps/*` -> `packages/*`).
+    let imported_files = build_imported_files_map(analyses, workspace_pkgs);
 
     // Build forward and reverse edges
     let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
@@ -1095,13 +1104,18 @@ fn is_eval_path(rel_path: &str) -> bool {
         || low.contains("/training/")
 }
 
-fn build_imported_files_map(analyses: &[FileAnalysis]) -> Vec<HashSet<usize>> {
+fn build_imported_files_map(
+    analyses: &[FileAnalysis],
+    workspace_pkgs: &HashMap<String, WorkspacePackage>,
+) -> Vec<HashSet<usize>> {
     let mut path_to_idx: HashMap<&str, usize> = HashMap::with_capacity(analyses.len());
     for (idx, fa) in analyses.iter().enumerate() {
         path_to_idx.insert(fa.rel_path.as_str(), idx);
     }
 
     let mut out = vec![HashSet::new(); analyses.len()];
+    let mut reexport_edges = vec![HashSet::new(); analyses.len()];
+
     for (src_idx, fa) in analyses.iter().enumerate() {
         let base_dir = fa
             .rel_path
@@ -1109,25 +1123,192 @@ fn build_imported_files_map(analyses: &[FileAnalysis]) -> Vec<HashSet<usize>> {
             .map(|(dir, _)| dir)
             .unwrap_or("");
         for imp in &fa.imports {
-            for spec in extract_relative_import_specs(imp) {
-                let norm = normalize_rel_import(base_dir, &spec);
-                let exts = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", "/index.ts", "/index.js"];
-                for ext in exts {
-                    let candidate = format!("{norm}{ext}");
-                    if let Some(&dst_idx) = path_to_idx.get(candidate.as_str()) {
-                        if dst_idx != src_idx {
-                            out[src_idx].insert(dst_idx);
-                        }
-                        break;
+            for spec in extract_import_specs(imp) {
+                if let Some(dst_idx) =
+                    resolve_import_spec(base_dir, &spec, &path_to_idx, workspace_pkgs)
+                {
+                    if dst_idx != src_idx {
+                        out[src_idx].insert(dst_idx);
+                    }
+                }
+            }
+        }
+        for reexp in &fa.reexports {
+            for spec in extract_import_specs(reexp) {
+                if let Some(dst_idx) =
+                    resolve_import_spec(base_dir, &spec, &path_to_idx, workspace_pkgs)
+                {
+                    if dst_idx != src_idx {
+                        reexport_edges[src_idx].insert(dst_idx);
                     }
                 }
             }
         }
     }
+
+    // Expand imported barrel files (`index.ts` / `export { ... } from './...'`) up to 3 hops
+    // so `import { fn } from '@org/pkg'` resolves straight to the defining module inside `@org/pkg`.
+    for (src_idx, dst_set) in out.iter_mut().enumerate() {
+        let mut frontier: Vec<usize> = dst_set.iter().copied().collect();
+        for _ in 0..3 {
+            let mut next_frontier = Vec::new();
+            for fidx in frontier {
+                for &re_dst in &reexport_edges[fidx] {
+                    if re_dst != src_idx && dst_set.insert(re_dst) {
+                        next_frontier.push(re_dst);
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = next_frontier;
+        }
+    }
+
     out
 }
 
-fn extract_relative_import_specs(import_stmt: &str) -> Vec<String> {
+fn resolve_candidate_path(norm: &str, path_to_idx: &HashMap<&str, usize>) -> Option<usize> {
+    const EXTS: &[&str] = &[
+        "",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".py",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.mjs",
+    ];
+    for ext in EXTS {
+        let candidate = format!("{norm}{ext}");
+        if let Some(&idx) = path_to_idx.get(candidate.as_str()) {
+            return Some(idx);
+        }
+    }
+    // TypeScript NodeNext ESM imports write `./foo.js` for `./foo.ts` on disk
+    for js_ext in [".js", ".mjs", ".cjs", ".jsx"] {
+        if let Some(stem) = norm.strip_suffix(js_ext) {
+            for ts_ext in [".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx"] {
+                let candidate = format!("{stem}{ts_ext}");
+                if let Some(&idx) = path_to_idx.get(candidate.as_str()) {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    // Map compiled `dist/...` targets in package.json back to `src/...`
+    if norm.starts_with("dist/") || norm.contains("/dist/") {
+        let src_norm = if let Some(rest) = norm.strip_prefix("dist/") {
+            format!("src/{rest}")
+        } else {
+            norm.replacen("/dist/", "/src/", 1)
+        };
+        if src_norm != norm {
+            return resolve_candidate_path(&src_norm, path_to_idx);
+        }
+    }
+    None
+}
+
+fn match_export_pattern(pattern: &str, target: &str, subpath: &str) -> Option<String> {
+    if pattern == subpath {
+        return Some(target.to_string());
+    }
+    let (pre, suf) = pattern.split_once('*')?;
+    if subpath.starts_with(pre) && subpath.ends_with(suf) && subpath.len() >= pre.len() + suf.len() {
+        let star = &subpath[pre.len()..subpath.len() - suf.len()];
+        return Some(target.replace('*', star));
+    }
+    None
+}
+
+fn resolve_import_spec(
+    base_dir: &str,
+    spec: &str,
+    path_to_idx: &HashMap<&str, usize>,
+    workspace_pkgs: &HashMap<String, WorkspacePackage>,
+) -> Option<usize> {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let norm = normalize_rel_import(base_dir, spec);
+        return resolve_candidate_path(&norm, path_to_idx);
+    }
+
+    if workspace_pkgs.is_empty() {
+        return None;
+    }
+
+    // Parse workspace package name (`@scope/name` or `name`) and optional subpath
+    let (pkg_name, subpath) = if let Some(rest_at) = spec.strip_prefix('@') {
+        let mut parts = rest_at.splitn(3, '/');
+        let scope = parts.next()?;
+        let name = parts.next()?;
+        let pkg = format!("@{scope}/{name}");
+        let sub = match parts.next() {
+            Some(s) if !s.is_empty() => format!("./{s}"),
+            _ => ".".to_string(),
+        };
+        (pkg, sub)
+    } else if let Some((name, rest)) = spec.split_once('/') {
+        (name.to_string(), format!("./{rest}"))
+    } else {
+        (spec.to_string(), ".".to_string())
+    };
+
+    let pkg = workspace_pkgs.get(&pkg_name)?;
+
+    // 1. Exact or wildcard match in package.json `"exports"`
+    if let Some(target) = pkg.exports.get(&subpath) {
+        let norm = normalize_rel_import(&pkg.dir, target);
+        if let Some(idx) = resolve_candidate_path(&norm, path_to_idx) {
+            return Some(idx);
+        }
+    }
+    for (pat, target) in &pkg.exports {
+        if pat.contains('*') {
+            if let Some(mapped) = match_export_pattern(pat, target, &subpath) {
+                let norm = normalize_rel_import(&pkg.dir, &mapped);
+                if let Some(idx) = resolve_candidate_path(&norm, path_to_idx) {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to `main`/`module` or conventional `src/index` / `src/<subpath>` layout
+    if subpath == "." {
+        if let Some(ref main_entry) = pkg.main_entry {
+            let norm = normalize_rel_import(&pkg.dir, main_entry);
+            if let Some(idx) = resolve_candidate_path(&norm, path_to_idx) {
+                return Some(idx);
+            }
+        }
+        for rel in ["./src/index", "./index"] {
+            let norm = normalize_rel_import(&pkg.dir, rel);
+            if let Some(idx) = resolve_candidate_path(&norm, path_to_idx) {
+                return Some(idx);
+            }
+        }
+    } else {
+        let sub_clean = subpath.trim_start_matches("./");
+        for rel in [format!("./src/{sub_clean}"), format!("./{sub_clean}")] {
+            let norm = normalize_rel_import(&pkg.dir, &rel);
+            if let Some(idx) = resolve_candidate_path(&norm, path_to_idx) {
+                return Some(idx);
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_import_specs(import_stmt: &str) -> Vec<String> {
     let mut specs = Vec::new();
     let bytes = import_stmt.as_bytes();
     let mut i = 0;
@@ -1142,7 +1323,7 @@ fn extract_relative_import_specs(import_stmt: &str) -> Vec<String> {
             }
             if j < bytes.len() {
                 let inner = &import_stmt[start..j];
-                if inner.starts_with("./") || inner.starts_with("../") {
+                if !inner.is_empty() && !inner.contains(char::is_whitespace) {
                     specs.push(inner.to_string());
                 }
                 i = j + 1;

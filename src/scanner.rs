@@ -1,6 +1,6 @@
 use crate::ast_extract::{analyze_code_file, FileAnalysis};
 use crate::fingerprint::{classify_file, fingerprint_repo, is_test_or_fixture_path, DiscoveredFile};
-use crate::graph::build_and_analyze_graph;
+use crate::graph::{build_and_analyze_graph, WorkspacePackage};
 use crate::model::{
     DomainPack, Finding, Language, ScanReport, Severity, SinkCatalog,
 };
@@ -129,13 +129,17 @@ pub fn scan_repo(opts: &ScanOptions) -> Result<ScanReport, String> {
     let (sql_findings, sql_sinks) =
         analyze_sql_and_configs(&sql_inputs, &catalog, has_supabase_context);
 
+    // Extract JS/TS workspace package map (`@org/pkg` -> package dir + `exports`) for monorepo import resolution
+    let workspace_pkgs = extract_workspace_packages(&loaded);
+
     // Map sources by relative path for call-graph snippet rendering
     let sources_by_path: HashMap<String, String> = loaded
         .into_iter()
         .map(|(df, content)| (df.rel_path, content))
         .collect();
 
-    let graph_out = build_and_analyze_graph(&code_analyses, &sources_by_path, sql_sinks);
+    let graph_out =
+        build_and_analyze_graph(&code_analyses, &sources_by_path, sql_sinks, &workspace_pkgs);
 
     // Merge, deduplicate, and sort all findings deterministically
     let mut all_findings: Vec<Finding> = Vec::new();
@@ -248,6 +252,85 @@ fn rule_priority(rule_id: &str) -> usize {
         "MISSING_HTTP_TIMEOUT" => 25,
         _ => 20,
     }
+}
+
+fn extract_export_target(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(obj) = val.as_object() {
+        for key in ["import", "default", "node", "require", "types"] {
+            if let Some(sub) = obj.get(key) {
+                if let Some(found) = extract_export_target(sub) {
+                    return Some(found);
+                }
+            }
+        }
+        for sub in obj.values() {
+            if let Some(found) = extract_export_target(sub) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn extract_workspace_packages(
+    loaded: &[(DiscoveredFile, String)],
+) -> HashMap<String, WorkspacePackage> {
+    let mut pkgs: HashMap<String, WorkspacePackage> = HashMap::new();
+    for (df, content) in loaded {
+        if df.lang != Language::Manifest {
+            continue;
+        }
+        if df.rel_path != "package.json" && !df.rel_path.ends_with("/package.json") {
+            continue;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(content) else {
+            continue;
+        };
+        let Some(name) = json.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let dir = df
+            .rel_path
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        let mut exports = HashMap::new();
+        if let Some(exp_val) = json.get("exports") {
+            if let Some(s) = exp_val.as_str() {
+                exports.insert(".".to_string(), s.to_string());
+            } else if let Some(map) = exp_val.as_object() {
+                for (k, v) in map {
+                    if let Some(target) = extract_export_target(v) {
+                        exports.insert(k.clone(), target);
+                    }
+                }
+            }
+        }
+        let main_entry = json
+            .get("module")
+            .or_else(|| json.get("main"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        // Prefer sub-package directories over root workspace manifests if names collide
+        if !dir.is_empty() || !pkgs.contains_key(name) {
+            pkgs.insert(
+                name.to_string(),
+                WorkspacePackage {
+                    dir,
+                    exports,
+                    main_entry,
+                },
+            );
+        }
+    }
+    pkgs
 }
 
 fn discover_files(root: &Path, include_tests: bool) -> Vec<DiscoveredFile> {

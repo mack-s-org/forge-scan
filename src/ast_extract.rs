@@ -2,7 +2,7 @@ use crate::model::{
     extract_snippet, DomainPack, EntrypointKind, Finding, Language, Severity, SinkCatalog,
     SinkCategory,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone)]
@@ -67,6 +67,7 @@ pub struct FileAnalysis {
     pub lang: Language,
     pub line_count: usize,
     pub imports: Vec<String>,
+    pub reexports: Vec<String>,
     pub is_client_component: bool,
     pub is_isolated_relay: bool,
     pub has_file_auth_guard: bool,
@@ -122,10 +123,14 @@ pub fn analyze_code_file(
     let is_server_action =
         first_300.contains("\"use server\"") || first_300.contains("'use server'");
 
-    // Collect imports from AST
+    // Collect imports & barrel re-exports from AST
     let mut imports = Vec::new();
-    collect_imports(root, bytes, lang, &mut imports);
+    let mut reexports = Vec::new();
+    collect_imports(root, bytes, lang, &mut imports, &mut reexports);
     let imports_joined = imports.join("\n").to_ascii_lowercase();
+
+    // Collect file-local compile-time string constants and private all-literal helper parameters
+    let const_ctx = collect_file_const_context(root, bytes, lang);
 
     let has_file_auth_guard = contains_any_symbol(source, &catalog.auth_guards.symbols);
     let has_file_rate_limit = contains_any_symbol(source, &catalog.rate_limit_guards.symbols);
@@ -148,6 +153,7 @@ pub fn analyze_code_file(
         is_isolated_relay,
         has_file_forge_wrapper,
         catalog,
+        &const_ctx,
         &mut functions,
         &mut local_findings,
         &mut covered_ranges,
@@ -165,6 +171,7 @@ pub fn analyze_code_file(
         is_isolated_relay,
         has_file_forge_wrapper,
         catalog,
+        &const_ctx,
         &covered_ranges,
         &mut local_findings,
     );
@@ -194,6 +201,7 @@ pub fn analyze_code_file(
         lang,
         line_count,
         imports,
+        reexports,
         is_client_component,
         is_isolated_relay,
         has_file_auth_guard,
@@ -209,8 +217,18 @@ fn node_text<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
     node.utf8_text(bytes).unwrap_or("")
 }
 
-fn collect_imports(node: Node<'_>, bytes: &[u8], lang: Language, out: &mut Vec<String>) {
+fn collect_imports(
+    node: Node<'_>,
+    bytes: &[u8],
+    lang: Language,
+    out: &mut Vec<String>,
+    reexports: &mut Vec<String>,
+) {
     let kind = node.kind();
+    let is_js_ts = matches!(
+        lang,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    );
     let is_import = match lang {
         Language::Python => kind == "import_statement" || kind == "import_from_statement",
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
@@ -224,9 +242,24 @@ fn collect_imports(node: Node<'_>, bytes: &[u8], lang: Language, out: &mut Vec<S
         out.push(node_text(node, bytes).to_string());
         return;
     }
+    // Collect JS/TS barrel re-exports (`export { x } from './y.js'`, `export * from './z.js'`)
+    if is_js_ts && kind == "export_statement" && node.child_by_field_name("source").is_some() {
+        let txt = node_text(node, bytes).to_string();
+        reexports.push(txt.clone());
+        out.push(txt);
+        return;
+    }
+    // Collect JS/TS dynamic `import('@pkg/subpath')` calls
+    if is_js_ts && kind == "call_expression" {
+        if let Some(fn_node) = node.child_by_field_name("function") {
+            if fn_node.kind() == "import" || node_text(fn_node, bytes).trim() == "import" {
+                out.push(node_text(node, bytes).to_string());
+            }
+        }
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_imports(child, bytes, lang, out);
+        collect_imports(child, bytes, lang, out, reexports);
     }
 }
 
@@ -243,6 +276,7 @@ fn extract_functions_recursive(
     is_isolated_relay: bool,
     has_file_forge_wrapper: bool,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
     functions: &mut Vec<FunctionInfo>,
     local_findings: &mut Vec<Finding>,
     covered_ranges: &mut Vec<(usize, usize)>,
@@ -279,6 +313,7 @@ fn extract_functions_recursive(
                 is_isolated_relay,
                 has_file_forge_wrapper,
                 catalog,
+                const_ctx,
                 local_findings,
             );
             functions.push(finfo);
@@ -296,6 +331,7 @@ fn extract_functions_recursive(
                     is_isolated_relay,
                     has_file_forge_wrapper,
                     catalog,
+                    const_ctx,
                     functions,
                     local_findings,
                     covered_ranges,
@@ -332,6 +368,19 @@ fn extract_functions_recursive(
                             "arrow_function" | "function_expression" | "function"
                         ) {
                             handler_fn = Some(child);
+                        } else if child.kind() == "call_expression" {
+                            // Support wrapped Express/Hono route handlers like `asyncRoute(async (req, res) => ...)`
+                            if let Some(inner_args) = child.child_by_field_name("arguments") {
+                                let mut inner_cur = inner_args.walk();
+                                for inner_ch in inner_args.children(&mut inner_cur) {
+                                    if matches!(
+                                        inner_ch.kind(),
+                                        "arrow_function" | "function_expression" | "function"
+                                    ) {
+                                        handler_fn = Some(inner_ch);
+                                    }
+                                }
+                            }
                         } else if child.kind() == "object" && handler_fn.is_none() {
                             // Support `Bun.serve({ fetch(req) { ... } })` / `Deno.serve({ handler(req) { ... } })`
                             let mut obj_cur = child.walk();
@@ -390,6 +439,7 @@ fn extract_functions_recursive(
                             is_isolated_relay,
                             has_file_forge_wrapper,
                             catalog,
+                            const_ctx,
                             local_findings,
                         );
                         if !finfo.entrypoints.contains(&reg_kind) {
@@ -402,6 +452,16 @@ fn extract_functions_recursive(
                             && (callee.ends_with(".get") || callee.ends_with(".head"))
                         {
                             finfo.is_read_only_http_get = true;
+                        }
+                        if !finfo.has_auth_guard
+                            && contains_any_symbol(reg_args_text, &catalog.auth_guards.symbols)
+                        {
+                            finfo.has_auth_guard = true;
+                        }
+                        if !finfo.has_rate_limit_guard
+                            && contains_any_symbol(reg_args_text, &catalog.rate_limit_guards.symbols)
+                        {
+                            finfo.has_rate_limit_guard = true;
                         }
                         finfo.entrypoint_label = format!("{callee} {label}");
                         functions.push(finfo);
@@ -442,6 +502,7 @@ fn extract_functions_recursive(
                     is_isolated_relay,
                     has_file_forge_wrapper,
                     catalog,
+                    const_ctx,
                     local_findings,
                 );
                 functions.push(finfo);
@@ -459,6 +520,7 @@ fn extract_functions_recursive(
                         is_isolated_relay,
                         has_file_forge_wrapper,
                         catalog,
+                        const_ctx,
                         functions,
                         local_findings,
                         covered_ranges,
@@ -508,6 +570,7 @@ fn extract_functions_recursive(
             is_isolated_relay,
             has_file_forge_wrapper,
             catalog,
+            const_ctx,
             local_findings,
         );
         functions.push(finfo);
@@ -525,6 +588,7 @@ fn extract_functions_recursive(
                 is_isolated_relay,
                 has_file_forge_wrapper,
                 catalog,
+                const_ctx,
                 functions,
                 local_findings,
                 covered_ranges,
@@ -547,6 +611,7 @@ fn extract_functions_recursive(
             is_isolated_relay,
             has_file_forge_wrapper,
             catalog,
+            const_ctx,
             functions,
             local_findings,
             covered_ranges,
@@ -577,19 +642,23 @@ fn classify_js_registration_call(callee: &str, args_text: &str) -> Option<Entryp
             return Some(EntrypointKind::HttpRoute);
         }
     }
-    if (lower.ends_with(".post")
-        || lower.ends_with(".put")
-        || lower.ends_with(".patch")
-        || lower.ends_with(".delete")
-        || lower.ends_with(".get"))
-        && (lower.starts_with("app.")
-            || lower.starts_with("router.")
-            || lower.starts_with("server.")
-            || lower.starts_with("fastify.")
-            || lower.starts_with("hono.")
-            || lower.starts_with("api."))
-    {
-        return Some(EntrypointKind::HttpRoute);
+    if let Some((recv, method)) = lower.rsplit_once('.') {
+        if matches!(method, "post" | "put" | "patch" | "delete" | "get") {
+            let trimmed_args = args_text.trim_start_matches('(').trim_start();
+            let first_arg_is_route_path = trimmed_args.starts_with("\"/")
+                || trimmed_args.starts_with("'/")
+                || trimmed_args.starts_with("`/");
+            let is_known_router = matches!(
+                recv,
+                "app" | "router" | "routes" | "server" | "fastify" | "hono" | "api"
+            ) || ((recv.ends_with("router")
+                || recv.ends_with("routes")
+                || recv.ends_with("app"))
+                && first_arg_is_route_path);
+            if is_known_router {
+                return Some(EntrypointKind::HttpRoute);
+            }
+        }
     }
     None
 }
@@ -609,6 +678,7 @@ fn analyze_function_node(
     is_isolated_relay: bool,
     has_file_forge_wrapper: bool,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
     local_findings: &mut Vec<Finding>,
 ) -> FunctionInfo {
     let name = override_name.unwrap_or_else(|| {
@@ -641,6 +711,8 @@ fn analyze_function_node(
         is_client_component,
         has_file_forge_wrapper,
         catalog,
+        const_ctx,
+        &name,
         false,
         true,
         &mut calls,
@@ -902,6 +974,7 @@ fn extract_module_scope(
     is_isolated_relay: bool,
     has_file_forge_wrapper: bool,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
     covered_ranges: &[(usize, usize)],
     local_findings: &mut Vec<Finding>,
 ) -> FunctionInfo {
@@ -919,6 +992,7 @@ fn extract_module_scope(
         is_client_component,
         has_file_forge_wrapper,
         catalog,
+        const_ctx,
         covered_ranges,
         &mut calls,
         &mut env_accesses,
@@ -1019,6 +1093,7 @@ fn walk_module_outside_functions(
     is_client_component: bool,
     has_file_forge_wrapper: bool,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
     covered_ranges: &[(usize, usize)],
     calls: &mut Vec<CallSite>,
     env_accesses: &mut Vec<EnvAccess>,
@@ -1044,6 +1119,8 @@ fn walk_module_outside_functions(
         is_client_component,
         has_file_forge_wrapper,
         catalog,
+        const_ctx,
+        "<module>",
         false,
         calls,
         env_accesses,
@@ -1063,6 +1140,7 @@ fn walk_module_outside_functions(
             is_client_component,
             has_file_forge_wrapper,
             catalog,
+            const_ctx,
             covered_ranges,
             calls,
             env_accesses,
@@ -1083,6 +1161,8 @@ fn walk_body_ast(
     is_client_component: bool,
     has_file_forge_wrapper: bool,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
     in_silent_try: bool,
     is_root: bool,
     calls: &mut Vec<CallSite>,
@@ -1144,6 +1224,8 @@ fn walk_body_ast(
                 is_client_component,
                 has_file_forge_wrapper,
                 catalog,
+                const_ctx,
+                current_fn_name,
                 if is_handler { in_silent_try } else { try_child_silent },
                 false,
                 calls,
@@ -1155,15 +1237,16 @@ fn walk_body_ast(
 
         if let Some(catch_line) = silent_catch_line {
             let swallowed_sink = calls[before_calls..].iter().find(|c| {
-                c.sink_match.as_ref().is_some_and(|s| {
-                    matches!(
-                        s.category,
-                        SinkCategory::Payment
-                            | SinkCategory::DbMutation
-                            | SinkCategory::OutboundComms
-                            | SinkCategory::HardwareActuator
-                    )
-                })
+                !is_cleanup_or_rollback_call(&c.callee, &c.args_text)
+                    && c.sink_match.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.category,
+                            SinkCategory::Payment
+                                | SinkCategory::DbMutation
+                                | SinkCategory::OutboundComms
+                                | SinkCategory::HardwareActuator
+                        )
+                    })
             });
             if let Some(sink_call) = swallowed_sink {
                 let (matched_code, snippet) = extract_snippet(source, catch_line);
@@ -1211,6 +1294,8 @@ fn walk_body_ast(
         is_client_component,
         has_file_forge_wrapper,
         catalog,
+        const_ctx,
+        current_fn_name,
         in_silent_try,
         calls,
         env_accesses,
@@ -1230,6 +1315,8 @@ fn walk_body_ast(
             is_client_component,
             has_file_forge_wrapper,
             catalog,
+            const_ctx,
+            current_fn_name,
             in_silent_try,
             false,
             calls,
@@ -1251,6 +1338,8 @@ fn inspect_ast_node(
     is_client_component: bool,
     _has_file_forge_wrapper: bool,
     catalog: &SinkCatalog,
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
     in_silent_try: bool,
     calls: &mut Vec<CallSite>,
     env_accesses: &mut Vec<EnvAccess>,
@@ -1305,7 +1394,7 @@ fn inspect_ast_node(
 
     let (has_dynamic_arg, is_first_arg_literal) = inspect_call_args(args_node, bytes, lang);
 
-    // Detect JS promise `.catch(() => {})` around a critical sink chain
+    // Detect JS promise `.catch(() => {})` around a critical sink chain (exempting rollback/cleanup)
     if matches!(
         lang,
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
@@ -1313,18 +1402,19 @@ fn inspect_ast_node(
         && is_noop_js_catch(&args_text)
     {
         let full_text = node_text(node, bytes);
-        if classify_sink_call(
-            full_text,
-            full_text,
-            full_text,
-            false,
-            true,
-            lang,
-            imports_joined,
-            source,
-            catalog,
-        )
-        .is_some()
+        if !is_cleanup_or_rollback_call(&raw_callee, full_text)
+            && classify_sink_call(
+                full_text,
+                full_text,
+                full_text,
+                false,
+                true,
+                lang,
+                imports_joined,
+                source,
+                catalog,
+            )
+            .is_some()
         {
             let (matched_code, snippet) = extract_snippet(source, line);
             local_findings.push(Finding {
@@ -1419,6 +1509,8 @@ fn inspect_ast_node(
         rel_path,
         lang,
         is_client_component,
+        const_ctx,
+        current_fn_name,
         local_findings,
     );
 
@@ -2332,6 +2424,8 @@ fn check_injection_call(
     rel_path: &str,
     lang: Language,
     is_client_component: bool,
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
     findings: &mut Vec<Finding>,
 ) {
     let clow = callee.to_ascii_lowercase();
@@ -2405,19 +2499,17 @@ fn check_injection_call(
         });
     }
 
-    // 3. Dynamic code execution (`eval`, `exec`, `new Function`, `vm.runInNewContext`)
-    if matches!(
+    // 3. Dynamic code execution (`eval`, Python `exec`, JS `new Function`/`vm.runInNewContext`)
+    let is_dynamic_exec = matches!(
         callee,
         "eval"
             | "builtins.eval"
-            | "exec"
-            | "builtins.exec"
             | "new Function"
             | "Function"
             | "vm.runInNewContext"
             | "vm.runInThisContext"
-    ) && !is_first_arg_literal
-    {
+    ) || (lang == Language::Python && matches!(callee, "exec" | "builtins.exec"));
+    if is_dynamic_exec && !is_first_arg_literal {
         let (matched_code, snippet) = extract_snippet(source, line);
         findings.push(Finding {
             rule_id: "DYNAMIC_CODE_EXEC".to_string(),
@@ -2456,7 +2548,14 @@ fn check_injection_call(
 
     if is_sql_exec
         && !is_client_component
-        && has_dynamic_sql_interpolation(args_node, first_arg_node, bytes, lang)
+        && has_dynamic_sql_interpolation(
+            args_node,
+            first_arg_node,
+            bytes,
+            lang,
+            const_ctx,
+            current_fn_name,
+        )
     {
         let (matched_code, snippet) = extract_snippet(source, line);
         findings.push(Finding {
@@ -2478,6 +2577,288 @@ fn check_injection_call(
     }
 }
 
+#[derive(Default)]
+struct FileConstContext {
+    /// File-local `const` identifiers initialized strictly to string literals or string-literal arrays.
+    const_string_idents: HashSet<String>,
+    /// Private (non-exported, non-escaped) file-local helper parameters whose EVERY call site passes a compile-time string literal.
+    const_helper_params: HashMap<String, HashSet<String>>,
+}
+
+fn unwrap_ts_const_expr(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "as_expression" | "satisfies_expression" | "parenthesized_expression"
+    ) {
+        if let Some(ch) = node.named_child(0) {
+            node = ch;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn is_static_string_node(node: Node<'_>, bytes: &[u8]) -> bool {
+    let n = unwrap_ts_const_expr(node);
+    match n.kind() {
+        "string" => true,
+        "template_string" => {
+            let mut cur = n.walk();
+            for ch in n.children(&mut cur) {
+                if ch.kind() == "template_substitution" {
+                    return false;
+                }
+            }
+            let _ = bytes;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_static_string_array_node(node: Node<'_>, bytes: &[u8]) -> bool {
+    let n = unwrap_ts_const_expr(node);
+    if n.kind() != "array" {
+        return false;
+    }
+    let mut cur = n.walk();
+    let mut count = 0usize;
+    for ch in n.named_children(&mut cur) {
+        if !is_static_string_node(ch, bytes) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn collect_file_const_context(root: Node<'_>, bytes: &[u8], lang: Language) -> FileConstContext {
+    let mut ctx = FileConstContext::default();
+    if !matches!(
+        lang,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) {
+        return ctx;
+    }
+
+    // Pass 1: Collect `const` string literals & static string-literal arrays (`const cols = ['a', 'b'] as const`)
+    collect_const_string_idents(root, bytes, &mut ctx.const_string_idents);
+
+    // Pass 2: Collect private (non-exported) file-local function declarations
+    let mut helper_params: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ambiguous_helpers: HashSet<String> = HashSet::new();
+    collect_private_helper_decls(root, bytes, lang, &mut helper_params, &mut ambiguous_helpers);
+    for dup in &ambiguous_helpers {
+        helper_params.remove(dup);
+    }
+    if helper_params.is_empty() {
+        return ctx;
+    }
+
+    // Pass 3: Verify every reference & call site to each private helper
+    let mut escaped: HashSet<String> = HashSet::new();
+    let mut call_counts: HashMap<String, usize> = HashMap::new();
+    let mut all_const_arg: HashMap<String, Vec<bool>> = helper_params
+        .iter()
+        .map(|(k, ps)| (k.clone(), vec![true; ps.len()]))
+        .collect();
+
+    inspect_private_helper_uses(
+        root,
+        bytes,
+        &ctx.const_string_idents,
+        &helper_params,
+        &mut escaped,
+        &mut call_counts,
+        &mut all_const_arg,
+    );
+
+    for (fn_name, param_names) in helper_params {
+        if escaped.contains(&fn_name) {
+            continue;
+        }
+        if call_counts.get(&fn_name).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        if let Some(flags) = all_const_arg.get(&fn_name) {
+            let mut safe_set = HashSet::new();
+            for (idx, pname) in param_names.into_iter().enumerate() {
+                if flags.get(idx).copied().unwrap_or(false) {
+                    safe_set.insert(pname);
+                }
+            }
+            if !safe_set.is_empty() {
+                ctx.const_helper_params.insert(fn_name, safe_set);
+            }
+        }
+    }
+
+    ctx
+}
+
+fn collect_const_string_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
+    if node.kind() == "lexical_declaration" && node_text(node, bytes).trim_start().starts_with("const") {
+        let mut cur = node.walk();
+        for ch in node.named_children(&mut cur) {
+            if ch.kind() == "variable_declarator" {
+                if let (Some(name_n), Some(val_n)) =
+                    (ch.child_by_field_name("name"), ch.child_by_field_name("value"))
+                {
+                    if name_n.kind() == "identifier"
+                        && (is_static_string_node(val_n, bytes)
+                            || is_static_string_array_node(val_n, bytes))
+                    {
+                        out.insert(node_text(name_n, bytes).to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        collect_const_string_idents(ch, bytes, out);
+    }
+}
+
+fn collect_private_helper_decls(
+    node: Node<'_>,
+    bytes: &[u8],
+    lang: Language,
+    out: &mut HashMap<String, Vec<String>>,
+    ambiguous: &mut HashSet<String>,
+) {
+    if node.kind() == "function_declaration" {
+        let is_exported = node
+            .parent()
+            .is_some_and(|p| p.kind() == "export_statement");
+        if !is_exported {
+            if let Some(name_n) = node.child_by_field_name("name") {
+                let name = node_text(name_n, bytes).to_string();
+                let params: Vec<String> = extract_params(node, bytes, lang)
+                    .into_iter()
+                    .map(|p| p.name)
+                    .collect();
+                if !name.is_empty() && !params.is_empty() {
+                    use std::collections::hash_map::Entry;
+                    match out.entry(name) {
+                        Entry::Occupied(e) => {
+                            ambiguous.insert(e.key().clone());
+                        }
+                        Entry::Vacant(v) => {
+                            v.insert(params);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        collect_private_helper_decls(ch, bytes, lang, out, ambiguous);
+    }
+}
+
+fn inspect_private_helper_uses(
+    node: Node<'_>,
+    bytes: &[u8],
+    const_idents: &HashSet<String>,
+    helpers: &HashMap<String, Vec<String>>,
+    escaped: &mut HashSet<String>,
+    call_counts: &mut HashMap<String, usize>,
+    all_const_arg: &mut HashMap<String, Vec<bool>>,
+) {
+    let kind = node.kind();
+    if kind == "call_expression" {
+        if let Some(fn_node) = node.child_by_field_name("function") {
+            if fn_node.kind() == "identifier" {
+                let name = node_text(fn_node, bytes);
+                if let Some(param_flags) = all_const_arg.get_mut(name) {
+                    *call_counts.entry(name.to_string()).or_insert(0) += 1;
+                    let mut arg_nodes = Vec::new();
+                    if let Some(args_n) = node.child_by_field_name("arguments") {
+                        let mut acur = args_n.walk();
+                        for ch in args_n.named_children(&mut acur) {
+                            arg_nodes.push(ch);
+                        }
+                    }
+                    for (idx, flag) in param_flags.iter_mut().enumerate() {
+                        if !*flag {
+                            continue;
+                        }
+                        let is_const = arg_nodes.get(idx).is_some_and(|arg| {
+                            if arg.kind() == "spread_element" {
+                                return false;
+                            }
+                            if is_static_string_node(*arg, bytes) {
+                                return true;
+                            }
+                            let unwrapped = unwrap_ts_const_expr(*arg);
+                            if unwrapped.kind() == "identifier" {
+                                let id = node_text(unwrapped, bytes);
+                                return const_idents.contains(id) || is_all_caps_const_ident(id);
+                            }
+                            false
+                        });
+                        if !is_const {
+                            *flag = false;
+                        }
+                    }
+                }
+            }
+        }
+    } else if kind == "identifier" || kind == "shorthand_property_identifier" {
+        let name = node_text(node, bytes);
+        if helpers.contains_key(name) {
+            if let Some(parent) = node.parent() {
+                let pk = parent.kind();
+                let is_decl_name = pk == "function_declaration"
+                    && parent
+                        .child_by_field_name("name")
+                        .is_some_and(|n| n.id() == node.id());
+                let is_direct_callee = pk == "call_expression"
+                    && parent
+                        .child_by_field_name("function")
+                        .is_some_and(|n| n.id() == node.id());
+                if !is_decl_name && !is_direct_callee {
+                    escaped.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        inspect_private_helper_uses(
+            ch,
+            bytes,
+            const_idents,
+            helpers,
+            escaped,
+            call_counts,
+            all_const_arg,
+        );
+    }
+}
+
+fn is_cleanup_or_rollback_call(callee: &str, args_text: &str) -> bool {
+    let clow = callee.to_ascii_lowercase();
+    let alow = args_text.to_ascii_lowercase();
+    if clow == "rollback"
+        || clow.ends_with(".rollback")
+        || clow.ends_with(".release")
+        || clow.ends_with(".close")
+        || clow.ends_with(".end")
+        || clow.ends_with(".abort")
+        || clow.ends_with(".destroy")
+        || clow.ends_with(".disconnect")
+        || clow.ends_with(".cleanup")
+    {
+        return true;
+    }
+    alow.contains("rollback") || alow.contains("savepoint")
+}
+
 fn is_all_caps_const_ident(expr: &str) -> bool {
     let t = expr.trim();
     t.len() >= 3
@@ -2485,7 +2866,183 @@ fn is_all_caps_const_ident(expr: &str) -> bool {
         && t.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-fn has_non_const_template_substitution(node: Node<'_>, bytes: &[u8]) -> bool {
+fn is_quoted_literal(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('"') && t.ends_with('"')))
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        && !t.as_bytes()[0].is_ascii_digit()
+}
+
+/// Returns true when a JS/TS template interpolation `${inner}` is strictly a compile-time
+/// constant identifier/array join/map, a safe positional SQL bind-placeholder generator
+/// (`$1,$2,...` or `?,?...`), or a private helper parameter proven all-literal at every call site.
+fn is_safe_sql_template_expr(
+    inner: &str,
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
+) -> bool {
+    let trimmed = inner.trim();
+    if is_all_caps_const_ident(trimmed) {
+        return true;
+    }
+    if const_ctx.const_string_idents.contains(trimmed) {
+        return true;
+    }
+    if const_ctx
+        .const_helper_params
+        .get(current_fn_name)
+        .is_some_and(|params| params.contains(trimmed))
+    {
+        return true;
+    }
+    if is_safe_const_array_expr(trimmed, &const_ctx.const_string_idents) {
+        return true;
+    }
+    if is_safe_placeholder_generator(trimmed) {
+        return true;
+    }
+    false
+}
+
+/// Matches `<CONST_ARRAY>.join(',')` and `<CONST_ARRAY>.map((x) => `s.${x}`).join(', ')`.
+fn is_safe_const_array_expr(expr: &str, const_idents: &HashSet<String>) -> bool {
+    let Some((lhs, join_rest)) = expr.rsplit_once(".join(") else {
+        return false;
+    };
+    let Some(join_arg) = join_rest.trim().strip_suffix(')') else {
+        return false;
+    };
+    if !is_quoted_literal(join_arg) {
+        return false;
+    }
+    let lhs_t = lhs.trim();
+    if is_all_caps_const_ident(lhs_t) || const_idents.contains(lhs_t) {
+        return true;
+    }
+    // Check `<CONST_ARRAY>.map((x) => `prefix.${x}`)`
+    if let Some((arr_ident, map_rest)) = lhs_t.split_once(".map(") {
+        let arr_t = arr_ident.trim();
+        if (is_all_caps_const_ident(arr_t) || const_idents.contains(arr_t))
+            && map_rest.trim().ends_with(')')
+        {
+            let map_inner = map_rest.trim().strip_suffix(')').unwrap_or("");
+            if let Some((params_raw, body_raw)) = map_inner.split_once("=>") {
+                let param = params_raw
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let body = body_raw.trim();
+                if is_simple_ident(param) && body.starts_with('`') && body.ends_with('`') {
+                    // Verify every `${...}` inside the map template is strictly `${param}`
+                    let inner_tpl = &body[1..body.len() - 1];
+                    let mut rest = inner_tpl;
+                    while let Some(pos) = rest.find("${") {
+                        let after = &rest[pos + 2..];
+                        let Some(end) = after.find('}') else {
+                            return false;
+                        };
+                        if after[..end].trim() != param {
+                            return false;
+                        }
+                        rest = &after[end + 1..];
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Matches pure SQL positional bind-placeholder builders such as:
+/// - `args.map((_, i) => `$${i + 1}`).join(',')`
+/// - `args.map((_, i) => '$' + (i + 1)).join(', ')`
+/// - `args.map(() => '?').join(',')`
+/// - `Array(n).fill('?').join(',')`
+///
+/// Rejects element-value interpolations like `args.map((v) => `'${v}'`).join(',')`!
+fn is_safe_placeholder_generator(expr: &str) -> bool {
+    let Some((lhs, join_rest)) = expr.rsplit_once(".join(") else {
+        return false;
+    };
+    let Some(join_arg) = join_rest.trim().strip_suffix(')') else {
+        return false;
+    };
+    if !is_quoted_literal(join_arg) {
+        return false;
+    }
+    let compact: String = lhs.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.ends_with(".fill('?')") || compact.ends_with(".fill(\"?\")") {
+        return true;
+    }
+    let Some((_, map_rest)) = compact.split_once(".map(") else {
+        return false;
+    };
+    let Some(map_inner) = map_rest.strip_suffix(')') else {
+        return false;
+    };
+    let Some((params_raw, body_raw)) = map_inner.split_once("=>") else {
+        return false;
+    };
+    if body_raw == "'?'" || body_raw == "\"?\"" || body_raw == "`?`" {
+        return true;
+    }
+    // Extract 2nd arrow parameter (the 0-based numeric index `i` in `(_, i) => ...`)
+    let params_clean = params_raw.trim_start_matches('(').trim_end_matches(')');
+    let mut parts = params_clean.split(',');
+    let _elem_param = parts.next();
+    let Some(idx_param_raw) = parts.next() else {
+        return false;
+    };
+    let idx_param = idx_param_raw.split(':').next().unwrap_or("").trim();
+    if !is_simple_ident(idx_param) {
+        return false;
+    }
+    // Template form: `` `$${<idx_arith>}` ``
+    let arith = if let Some(inner) = body_raw
+        .strip_prefix("`$${")
+        .and_then(|s| s.strip_suffix("}`"))
+    {
+        inner
+    } else if let Some(inner) = body_raw
+        .strip_prefix("'$'+")
+        .or_else(|| body_raw.strip_prefix("\"$\"+"))
+    {
+        inner
+    } else {
+        return false;
+    };
+    // Verify arithmetic expression contains ONLY `idx_param`, digits, `+`, `-`, `(`, `)`
+    if !arith.contains(idx_param) {
+        return false;
+    }
+    let remainder = arith.replace(idx_param, "");
+    remainder
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'(' | b')'))
+}
+
+fn has_non_const_template_substitution(
+    node: Node<'_>,
+    bytes: &[u8],
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
+) -> bool {
     if node.kind() == "template_substitution" {
         let raw = node_text(node, bytes);
         let inner = raw
@@ -2493,11 +3050,11 @@ fn has_non_const_template_substitution(node: Node<'_>, bytes: &[u8]) -> bool {
             .and_then(|s| s.strip_suffix('}'))
             .unwrap_or(raw)
             .trim();
-        return !is_all_caps_const_ident(inner);
+        return !is_safe_sql_template_expr(inner, const_ctx, current_fn_name);
     }
     let mut cur = node.walk();
     for ch in node.children(&mut cur) {
-        if has_non_const_template_substitution(ch, bytes) {
+        if has_non_const_template_substitution(ch, bytes, const_ctx, current_fn_name) {
             return true;
         }
     }
@@ -2509,6 +3066,8 @@ fn has_dynamic_sql_interpolation(
     first_arg_node: Option<Node<'_>>,
     bytes: &[u8],
     lang: Language,
+    const_ctx: &FileConstContext,
+    current_fn_name: &str,
 ) -> bool {
     // Exclude Prisma/Postgres tagged template literals (`$queryRaw` / `sql\`...\``) which bind `${...}` safely!
     if let Some(anode) = args_node {
@@ -2530,7 +3089,7 @@ fn has_dynamic_sql_interpolation(
         return false;
     }
 
-    // Check strictly argument 0 (never bind-parameter arrays in argument 1, and never ALL_CAPS column-list constants!)
+    // Check strictly argument 0 (never bind-parameter arrays in argument 1, and never compile-time constant SQL fragments!)
     match lang {
         Language::Python => {
             arg0_text.contains("f\"")
@@ -2542,7 +3101,7 @@ fn has_dynamic_sql_interpolation(
                 || arg0_text.contains("' + ")
         }
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            has_non_const_template_substitution(arg0, bytes)
+            has_non_const_template_substitution(arg0, bytes, const_ctx, current_fn_name)
                 || arg0_text.contains("\" + ")
                 || arg0_text.contains("' + ")
                 || arg0_text.contains("` + ")

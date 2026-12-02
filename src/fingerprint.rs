@@ -54,14 +54,24 @@ pub fn classify_file(path: &Path) -> Option<Language> {
 
 pub fn is_test_or_fixture_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
+    if lower.starts_with("tools/scripts/") || lower.contains("/tools/scripts/") {
+        return true;
+    }
     let parts: Vec<&str> = lower.split('/').collect();
     for part in &parts {
         if matches!(
             *part,
             "tests"
                 | "test"
+                | "testing"
+                | "test-utils"
+                | "test_utils"
+                | "testutils"
+                | "test-helpers"
+                | "test_helpers"
                 | "__tests__"
                 | "__mocks__"
+                | "__fixtures__"
                 | "mocks"
                 | "fixtures"
                 | "testdata"
@@ -74,6 +84,7 @@ pub fn is_test_or_fixture_path(rel_path: &str) -> bool {
                 | "bench"
                 | "benches"
                 | "benchmarks"
+                | "profiling"
                 | "vendor"
                 | "node_modules"
                 | "dist"
@@ -94,6 +105,15 @@ pub fn is_test_or_fixture_path(rel_path: &str) -> bool {
             || fname.ends_with("_test.rs")
             || fname.contains(".test.")
             || fname.contains(".spec.")
+            || fname.contains("-fixture.")
+            || fname.contains("_fixture.")
+            || fname.contains(".fixture.")
+            || fname.contains("-mock.")
+            || fname.contains("_mock.")
+            || fname.contains(".mock.")
+            || fname.contains("-stub.")
+            || fname.contains("_stub.")
+            || fname.contains(".stub.")
             || fname.ends_with(".stories.tsx")
             || fname.ends_with(".stories.ts")
             || fname.ends_with(".d.ts")

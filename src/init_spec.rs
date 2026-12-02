@@ -568,15 +568,26 @@ fn collect_isolated_secrets(report: &ScanReport) -> Vec<String> {
         }
     }
 
-    // Include explicit secret env vars flagged in findings (e.g., KEY_ISOLATION_VIOLATION)
+    // Include explicit uppercase secret env vars flagged in findings (e.g., KEY_ISOLATION_VIOLATION)
     for f in &report.findings {
         if matches!(
             f.rule_id.as_str(),
             "KEY_ISOLATION_VIOLATION" | "CLIENT_EXPOSED_SECRET_ENV" | "DOCKER_BAKED_SECRET"
         ) {
-            if let Some((_, after)) = f.title.split_once('`') {
-                if let Some((env_raw, _)) = after.split_once('`') {
-                    if let Some(clean_env) = sanitize_env_name(env_raw) {
+            let mut rest = f.title.as_str();
+            while let Some((_, after)) = rest.split_once('`') {
+                let Some((token, tail)) = after.split_once('`') else {
+                    break;
+                };
+                rest = tail;
+                // Only extract actual ALL_CAPS environment variable identifiers, never camelCase function names
+                let is_env_var = token.len() >= 3
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && token.bytes().any(|b| b.is_ascii_uppercase());
+                if is_env_var {
+                    if let Some(clean_env) = sanitize_env_name(token) {
                         if clean_env.contains("KEY")
                             || clean_env.contains("SECRET")
                             || clean_env.contains("TOKEN")

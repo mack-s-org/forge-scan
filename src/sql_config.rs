@@ -38,6 +38,122 @@ fn re_enable_rls() -> &'static Regex {
     })
 }
 
+fn re_revoke_on_table() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bREVOKE\s+ALL(?:\s+PRIVILEGES)?\s+ON\s+(?:TABLE\s+)?([^;]+?)\s+FROM\s+([^;]+)"#)
+            .expect("valid revoke regex")
+    })
+}
+
+fn re_supabase_role_sql() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:TO|GRANT\b[^;]*\bTO)\s+(?:anon|authenticated|service_role)\b"#)
+            .expect("valid supabase role regex")
+    })
+}
+
+fn is_sql_migration_path(lower_path: &str) -> bool {
+    lower_path.starts_with("migrations/")
+        || lower_path.contains("/migrations/")
+        || lower_path.starts_with("db/migrate/")
+        || lower_path.contains("/db/migrate/")
+}
+
+/// Split SQL text on top-level `;` while skipping semicolons inside single-quoted
+/// strings and `$$...$$` / `$tag$...$tag$` dollar-quoted PL/pgSQL bodies.
+fn split_sql_statements(cleaned: &str) -> Vec<(usize, &str)> {
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut dollar_tag: Option<Vec<u8>> = None;
+
+    while i < bytes.len() {
+        if let Some(ref tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'$' {
+                dollar_tag = Some(bytes[i..=j].to_vec());
+                i = j + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b';' {
+            out.push((start, &cleaned[start..i]));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < cleaned.len() {
+        out.push((start, &cleaned[start..]));
+    }
+    out
+}
+
+fn parse_revoked_tables(table_list: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in table_list.split(',') {
+        let cleaned = raw.trim().trim_start_matches("ONLY ").trim();
+        let token = cleaned
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((schema, table)) = token.split_once('.') {
+            let s = schema.trim_matches('"').to_ascii_lowercase();
+            let t = table.trim_matches('"').to_ascii_lowercase();
+            if !s.is_empty() && !t.is_empty() {
+                out.push((s, t));
+            }
+        } else {
+            out.push(("public".to_string(), token.to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+fn roles_include_public_or_anon(roles_clause: &str) -> bool {
+    roles_clause.split([',', ' ', '\t', '\n', '\r']).any(|tok| {
+        let t = tok.trim().trim_matches('"');
+        t.eq_ignore_ascii_case("public") || t.eq_ignore_ascii_case("anon")
+    })
+}
+
 fn re_storage_bucket() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -122,23 +238,24 @@ pub fn analyze_sql_and_configs(
 
     let mut created_tables: Vec<CreatedTable> = Vec::new();
     let mut rls_enabled: HashSet<(String, String)> = HashSet::new();
-    let mut repo_uses_rls_or_supabase = has_supabase_context;
+    let mut public_revoked: HashSet<(String, String)> = HashSet::new();
+    let mut repo_uses_supabase = has_supabase_context;
 
     for item in inputs {
         match item.lang {
             Language::Sql => {
                 let lower_path = item.rel_path.to_ascii_lowercase();
                 if lower_path.contains("supabase") {
-                    repo_uses_rls_or_supabase = true;
+                    repo_uses_supabase = true;
                 }
                 let cleaned = strip_sql_comments_preserve_lines(item.content);
                 let lower_sql = cleaned.to_ascii_lowercase();
-                if lower_sql.contains("row level security")
-                    || lower_sql.contains("create policy")
-                    || lower_sql.contains("auth.uid()")
+                if lower_sql.contains("auth.uid()")
                     || lower_sql.contains("storage.buckets")
+                    || lower_sql.contains("storage.objects")
+                    || re_supabase_role_sql().is_match(&cleaned)
                 {
-                    repo_uses_rls_or_supabase = true;
+                    repo_uses_supabase = true;
                 }
 
                 for cap in re_enable_rls().captures_iter(&cleaned) {
@@ -148,6 +265,16 @@ pub fn analyze_sql_and_configs(
                         .unwrap_or_else(|| "public".to_string());
                     let table = cap[2].to_ascii_lowercase();
                     rls_enabled.insert((schema, table));
+                }
+
+                for cap in re_revoke_on_table().captures_iter(&cleaned) {
+                    let table_list = &cap[1];
+                    let roles_clause = &cap[2];
+                    if roles_include_public_or_anon(roles_clause) {
+                        for key in parse_revoked_tables(table_list) {
+                            public_revoked.insert(key);
+                        }
+                    }
                 }
 
                 for cap in re_create_table().captures_iter(&cleaned) {
@@ -206,51 +333,54 @@ pub fn analyze_sql_and_configs(
                     });
                 }
 
-                // Unqualified UPDATE/DELETE without WHERE inside SQL scripts
-                let mut stmt_start = 0usize;
-                for raw_stmt in cleaned.split(';') {
+                // Unqualified UPDATE/DELETE without WHERE inside non-migration SQL scripts
+                // (schema migrations legitimately run whole-table backfills for newly added columns).
+                let is_migration = is_sql_migration_path(&lower_path);
+                for (stmt_start, raw_stmt) in split_sql_statements(&cleaned) {
                     let trimmed = raw_stmt.trim();
                     if re_sql_dml_no_where().is_match(trimmed) {
                         let up = trimmed.to_ascii_uppercase();
-                        let line = line_number_at_offset(&cleaned, stmt_start);
+                        let leading_ws = raw_stmt.len() - raw_stmt.trim_start().len();
+                        let line = line_number_at_offset(&cleaned, stmt_start + leading_ws);
                         let (matched_code, snippet) = extract_snippet(item.content, line);
-                        sinks.push(SinkRecord {
-                            rule_id: "SINK_SQL_DML".to_string(),
-                            category: SinkCategory::DbMutation,
-                            domain: DomainPack::WebAuthSupabase,
-                            file: item.rel_path.to_string(),
-                            line,
-                            function_name: "<sql>".to_string(),
-                            callee: if up.starts_with("DELETE") {
-                                "SQL DELETE".to_string()
-                            } else {
-                                "SQL UPDATE".to_string()
-                            },
-                            verified_by_forge: false,
-                            matched_code: matched_code.clone(),
-                            snippet: snippet.clone(),
-                            reachable_entrypoints: Vec::new(),
-                        });
-                        if !up.contains(" WHERE ") && !up.contains("\nWHERE ") {
-                            findings.push(Finding {
-                                rule_id: "SQL_UNBOUNDED_MUTATION".to_string(),
-                                title: "SQL UPDATE/DELETE statement without WHERE clause".to_string(),
-                                severity: Severity::High,
+                        if !is_migration {
+                            sinks.push(SinkRecord {
+                                rule_id: "SINK_SQL_DML".to_string(),
+                                category: SinkCategory::DbMutation,
                                 domain: DomainPack::WebAuthSupabase,
                                 file: item.rel_path.to_string(),
                                 line,
-                                matched_code,
-                                snippet,
-                                attack_vector: "Executing an unfiltered UPDATE or DELETE mutates or wipes every row in the target table.".to_string(),
-                                rationale: "SQL mutation statement has no WHERE predicate.".to_string(),
-                                remediation: "Add an explicit WHERE predicate scoped to tenant/primary key, or wrap destructive migrations in a reviewed transaction.".to_string(),
-                                call_chain: Vec::new(),
-                                sink_category: Some(SinkCategory::DbMutation),
-                                loopback_only: false,
+                                function_name: "<sql>".to_string(),
+                                callee: if up.starts_with("DELETE") {
+                                    "SQL DELETE".to_string()
+                                } else {
+                                    "SQL UPDATE".to_string()
+                                },
+                                verified_by_forge: false,
+                                matched_code: matched_code.clone(),
+                                snippet: snippet.clone(),
+                                reachable_entrypoints: Vec::new(),
                             });
+                            if !up.contains(" WHERE ") && !up.contains("\nWHERE ") {
+                                findings.push(Finding {
+                                    rule_id: "SQL_UNBOUNDED_MUTATION".to_string(),
+                                    title: "SQL UPDATE/DELETE statement without WHERE clause".to_string(),
+                                    severity: Severity::High,
+                                    domain: DomainPack::WebAuthSupabase,
+                                    file: item.rel_path.to_string(),
+                                    line,
+                                    matched_code,
+                                    snippet,
+                                    attack_vector: "Executing an unfiltered UPDATE or DELETE mutates or wipes every row in the target table.".to_string(),
+                                    rationale: "SQL mutation statement has no WHERE predicate.".to_string(),
+                                    remediation: "Add an explicit WHERE predicate scoped to tenant/primary key, or wrap destructive migrations in a reviewed transaction.".to_string(),
+                                    call_chain: Vec::new(),
+                                    sink_category: Some(SinkCategory::DbMutation),
+                                    loopback_only: false,
+                                });
+                            }
                         }
                     }
-                    stmt_start += raw_stmt.len() + 1;
                 }
             }
             Language::Env => {
@@ -266,8 +396,10 @@ pub fn analyze_sql_and_configs(
         }
     }
 
-    // Cross-file Supabase/Postgres RLS check: only fire if repo uses Supabase or Postgres RLS
-    if repo_uses_rls_or_supabase {
+    // Cross-file Supabase/PostgREST RLS check: only fire when the repository actually uses
+    // Supabase/PostgREST (never on standard AWS/Aurora/RDS Postgres databases that lock tables
+    // down via REVOKE ALL ... FROM public + SECURITY DEFINER RPCs).
+    if repo_uses_supabase {
         let mut seen_tables: HashMap<(String, String), bool> = HashMap::new();
         for tbl in created_tables {
             if tbl.schema != "public" {
@@ -279,7 +411,7 @@ pub fn analyze_sql_and_configs(
             }
             seen_tables.insert(key.clone(), true);
 
-            if !rls_enabled.contains(&key) {
+            if !rls_enabled.contains(&key) && !public_revoked.contains(&key) {
                 findings.push(Finding {
                     rule_id: "SUPABASE_MISSING_RLS".to_string(),
                     title: format!("Table `public.{}` lacks Row Level Security (RLS)", tbl.name),
