@@ -176,9 +176,28 @@ export async function POST(req: Request) {
     assert!(rls_findings[0].title.contains("invoices"));
 
     let init = init_forge_spec(&dir, &dir.join("forge.yaml"), true, false).expect("init");
-    assert!(init.yaml_content.contains("ledger_airlock"));
-    assert!(init.yaml_content.contains("ai_tool_guardrail"));
-    assert!(init.yaml_content.contains("actuator_envelope"));
+    assert!(
+        init.yaml_content.contains("USD_CENTS"),
+        "payment sink must synthesize USD_CENTS flow:\n{}",
+        init.yaml_content
+    );
+    assert!(
+        init.yaml_content.contains("ai_tool_"),
+        "discovered AI tool must synthesize real ai_tool_ flow:\n{}",
+        init.yaml_content
+    );
+    assert!(
+        init.yaml_content.contains("THRUST_MILLI") || init.yaml_content.contains("DOSE_UL"),
+        "discovered hardware sink must synthesize actuator flow:\n{}",
+        init.yaml_content
+    );
+    let chk = forge_scan::blueprint::check_forge_yaml_str(&init.yaml_content)
+        .expect("synthesized forge.yaml must parse in local verifier");
+    assert!(
+        chk.passed,
+        "synthesized forge.yaml must pass forge-scan check: {chk:?}\n{}",
+        init.yaml_content
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

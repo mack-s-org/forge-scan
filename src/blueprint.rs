@@ -1187,11 +1187,15 @@ pub fn check_blueprint(graph: &BlueprintGraph) -> BlueprintCheckReport {
     }
 }
 
+pub fn check_forge_yaml_str(raw: &str) -> Result<BlueprintCheckReport, String> {
+    let graph = parse_forge_yaml_local(raw)?;
+    Ok(check_blueprint(&graph))
+}
+
 pub fn check_forge_yaml_file(path: &Path) -> Result<BlueprintCheckReport, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    let graph = parse_forge_yaml_local(&raw)?;
-    Ok(check_blueprint(&graph))
+    check_forge_yaml_str(&raw)
 }
 
 fn baseline_valid_graph() -> BlueprintGraph {

@@ -79,6 +79,7 @@ cp ~/.local/share/forge-scan/plugins/hooks/pre-commit .git/hooks/pre-commit && c
 - [src/whitebox.rs](src/whitebox.rs) — `tree-sitter` branch constant (`C-1/C/C+1`) & literal extraction, Pydantic/Zod/TS interface schemas, and loopback OpenAPI discovery.
 - [src/fuzz.rs](src/fuzz.rs) — Isolated real-execution boundary, FastAPI `TestClient`, barrier race fuzzer, and delta-debugging `curl` reproducer shrinker.
 - [src/blueprint.rs](src/blueprint.rs) — `<5 ms` big-int Kirchhoff conservation, Tarjan SCC cycle check, bounded BFS 3-step counterexamples, and 15-trap `verify-verifier`.
+- [src/init_spec.rs](src/init_spec.rs) — Real entrypoint-to-sink `forge.yaml` flow synthesis (semantic units, clamped AI tool params, isolated secrets, and full call-chain provenance).
 - [src/sample_receipt.rs](src/sample_receipt.rs) — Byte-pinned 1,968-byte `clamp16` ARM64 machine-code image, FIPS 180-4 SHA-256, and RFC 6962 Merkle inclusion/consistency verification.
 - [sinks.toml](sinks.toml) — Declarative sink packs (`Commerce/Ledger`, `AI/MCP Agent`, `Web/Auth/Supabase`, `Cyber-Physical/Hardware`).
 - [plugins/](plugins/) — Native Claude Code, Cursor, Codex, and `pre-commit` configurations.
