@@ -1,0 +1,36 @@
+name: 'Forge Scan'
+description: '100% local-first polyglot sink-first codebase scanner, white-box fuzzer, and blueprint verifier'
+inputs:
+  path:
+    description: 'Directory to scan'
+    required: false
+    default: '.'
+  strict:
+    description: 'Fail the check on critical or high findings'
+    required: false
+    default: 'false'
+  diff:
+    description: 'Scan only files changed against git base'
+    required: false
+    default: 'false'
+  version:
+    description: 'forge-scan release version tag to install (default: latest)'
+    required: false
+    default: 'latest'
+runs:
+  using: 'composite'
+  steps:
+    - name: Install forge-scan (SHA-256 verified)
+      shell: bash
+      env:
+        FORGE_SCAN_VERSION: ${{ inputs.version }}
+      run: |
+        curl -fsSL "https://github.com/mack-s-org/forge-scan/releases/latest/download/install.sh" | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    - name: Run forge-scan
+      shell: bash
+      run: |
+        ARGS=("scan" "${{ inputs.path }}")
+        if [ "${{ inputs.strict }}" = "true" ]; then ARGS+=("--strict"); fi
+        if [ "${{ inputs.diff }}" = "true" ]; then ARGS+=("--diff"); fi
+        "$HOME/.local/bin/forge-scan" "${ARGS[@]}"
