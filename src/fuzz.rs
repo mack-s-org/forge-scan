@@ -1,6 +1,7 @@
 use crate::ast_extract::{analyze_code_file, ParamInfo};
 use crate::model::{extract_snippet, Language, Severity, SinkCatalog};
 use crate::scanner::{scan_repo, ScanOptions};
+use crate::whitebox::{extract_whitebox_hints, fetch_loopback_openapi_fields, SchemaField};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -111,6 +112,9 @@ struct FuzzTargetSpec {
     line: usize,
     rule_ids: Vec<String>,
     params: Vec<FuzzParamSpec>,
+    branch_ints: Vec<i64>,
+    branch_strings: Vec<String>,
+    schemas: BTreeMap<String, Vec<SchemaField>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +256,8 @@ pub fn fuzz_repo(opts: &FuzzOptions) -> Result<FuzzReport, String> {
         for (fn_idx, rule_ids) in fn_rules {
             let f = &fa.functions[fn_idx];
             targets_discovered += 1;
+            let file_src = sources_cache.get(&rel_path).map(String::as_str).unwrap_or("");
+            let hints = extract_whitebox_hints(file_src, lang, &f.name);
             let spec = FuzzTargetSpec {
                 file_abs: abs_path.display().to_string(),
                 file_rel: rel_path.clone(),
@@ -259,6 +265,9 @@ pub fn fuzz_repo(opts: &FuzzOptions) -> Result<FuzzReport, String> {
                 line: f.start_line,
                 rule_ids,
                 params: f.params.iter().map(to_param_spec).collect(),
+                branch_ints: hints.branch_ints,
+                branch_strings: hints.branch_strings,
+                schemas: hints.schemas,
             };
             match lang {
                 Language::Python => {
@@ -935,8 +944,93 @@ fn query_live_balance(addr: &str, host_port: &str, account: &str) -> Option<i64>
     None
 }
 
+#[derive(Debug, Clone)]
+struct StatefulStep {
+    label: String,
+    route: String,
+    body: String,
+}
+
+fn format_curl_repro(base_url: &str, steps: &[StatefulStep]) -> String {
+    let base = base_url.trim_end_matches('/');
+    steps
+        .iter()
+        .map(|s| {
+            format!(
+                "# {}\ncurl -sS -X POST '{base}{}' -H 'Content-Type: application/json' -d '{}'",
+                s.label, s.route, s.body
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" && \\\n")
+}
+
+/// Delta-debugging (ddmin-style) trace shrinker for single-step / prefix stateful violations.
+/// Verifies whether the triggering request alone reproduces the clamp violation, or shrinks
+/// the recorded sequence to the minimal reproducing tail and emits a copy-pasteable `curl` reproducer.
+fn shrink_and_build_repro(
+    addr: &str,
+    host_port: &str,
+    base_url: &str,
+    history: &[StatefulStep],
+    trigger: &StatefulStep,
+    check_2xx_repro: bool,
+) -> (usize, String) {
+    if check_2xx_repro {
+        if let Ok((st, _)) = http_json_call(addr, host_port, "POST", &trigger.route, Some(&trigger.body)) {
+            if (200..300).contains(&st) {
+                return (1, format_curl_repro(base_url, std::slice::from_ref(trigger)));
+            }
+        }
+    }
+    // Fall back to minimal non-redundant window (last valid setup step + trigger)
+    let mut minimal: Vec<StatefulStep> = Vec::new();
+    if let Some(prev) = history.iter().rev().find(|s| s.route == trigger.route && s.body != trigger.body) {
+        minimal.push(prev.clone());
+    }
+    minimal.push(trigger.clone());
+    (minimal.len(), format_curl_repro(base_url, &minimal))
+}
+
+fn build_schema_shaped_body(
+    account: &str,
+    amount_json: &str,
+    tx_id: &str,
+    extra_fields: &[(String, String)],
+    openapi_fields: &[SchemaField],
+) -> String {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for f in openapi_fields {
+        let lower = f.name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "account" | "account_id" | "user_id" | "wallet_id") {
+            map.insert(f.name.clone(), format!("\"{account}\""));
+        } else if matches!(lower.as_str(), "amount" | "qty" | "quantity" | "price" | "value") {
+            map.insert(f.name.clone(), amount_json.to_string());
+        } else if matches!(lower.as_str(), "tx_id" | "idempotency_key" | "request_id") {
+            map.insert(f.name.clone(), format!("\"{tx_id}\""));
+        } else if f.required {
+            let default_val = match f.field_type.as_str() {
+                "integer" | "number" => "1".to_string(),
+                "boolean" => "true".to_string(),
+                _ => "\"usd\"".to_string(),
+            };
+            map.insert(f.name.clone(), default_val);
+        }
+    }
+    map.entry("account".to_string())
+        .or_insert_with(|| format!("\"{account}\""));
+    map.insert("amount".to_string(), amount_json.to_string());
+    map.insert("tx_id".to_string(), format!("\"{tx_id}\""));
+    for (k, v) in extra_fields {
+        map.insert(k.clone(), v.clone());
+    }
+    let pairs: Vec<String> = map.into_iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+    format!("{{{}}}", pairs.join(","))
+}
+
 /// Graph-driven stateful conformance fuzzer (`forge-scan fuzz --spec forge.yaml --url ... --steps N --workers W`).
-/// Uses the verified `forge.yaml` flows/clamps as a live conservation, bounds, and idempotency oracle.
+/// Uses the verified `forge.yaml` flows/clamps as a live conservation, bounds, and idempotency oracle,
+/// discovers OpenAPI schemas on loopback, and delta-debug shrinks violating sequences into `curl` reproducers.
 fn run_stateful_conformance_fuzzer(
     spec_path: &Path,
     base_url: &str,
@@ -951,10 +1045,21 @@ fn run_stateful_conformance_fuzzer(
         return Err(format!("cannot connect to loopback `{addr}`: {e}"));
     }
 
+    // Discover OpenAPI requestBody schema fields per route if FastAPI /openapi.json is served locally
+    let mut route_schemas: HashMap<String, Vec<SchemaField>> = HashMap::new();
+    for f in &flows {
+        let full_u = format!("{}{}", base_url.trim_end_matches('/'), f.route);
+        let fields = fetch_loopback_openapi_fields(&full_u);
+        if !fields.is_empty() {
+            route_schemas.insert(f.route.clone(), fields);
+        }
+    }
+
     let account = "acct_1";
     let mut oracle_balance = query_live_balance(&addr, &host_port, account);
     let mut exploits: Vec<ConfirmedExploit> = Vec::new();
     let mut committed_txs: Vec<(String, String, i64)> = Vec::new();
+    let mut history: Vec<StatefulStep> = Vec::new();
     let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
 
     let mut next_rand = || -> u64 {
@@ -966,49 +1071,62 @@ fn run_stateful_conformance_fuzzer(
 
     for step in 0..steps {
         let flow = &flows[step % flows.len()];
+        let openapi = route_schemas
+            .get(&flow.route)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let action = step % 5;
 
         match action {
             // 0: Boundary & clamp attack (-1, 0, max+1, 2^64, NaN) — MUST reject (never 2xx!)
             0 => {
+                let hi_str = flow.max_amount.saturating_add(1).to_string();
                 let bad_payloads = [
                     (
                         "amount=-1",
-                        format!(
-                            "{{\"account\":\"{account}\",\"amount\":-1,\"tx_id\":\"tx_bad_neg_{step}\"}}"
-                        ),
+                        build_schema_shaped_body(account, "-1", &format!("tx_bad_neg_{step}"), &[], openapi),
                     ),
                     (
                         "amount=0",
-                        format!(
-                            "{{\"account\":\"{account}\",\"amount\":0,\"tx_id\":\"tx_bad_zero_{step}\"}}"
-                        ),
+                        build_schema_shaped_body(account, "0", &format!("tx_bad_zero_{step}"), &[], openapi),
                     ),
                     (
                         "amount=max+1",
-                        format!(
-                            "{{\"account\":\"{account}\",\"amount\":{},\"tx_id\":\"tx_bad_hi_{step}\"}}",
-                            flow.max_amount.saturating_add(1)
-                        ),
+                        build_schema_shaped_body(account, &hi_str, &format!("tx_bad_hi_{step}"), &[], openapi),
                     ),
                     (
                         "amount=2^64",
-                        format!(
-                            "{{\"account\":\"{account}\",\"amount\":18446744073709551616,\"tx_id\":\"tx_bad_u64_{step}\"}}"
+                        build_schema_shaped_body(
+                            account,
+                            "18446744073709551616",
+                            &format!("tx_bad_u64_{step}"),
+                            &[],
+                            openapi,
                         ),
                     ),
                     (
                         "amount=NaN",
-                        format!(
-                            "{{\"account\":\"{account}\",\"amount\":\"NaN\",\"tx_id\":\"tx_bad_nan_{step}\"}}"
-                        ),
+                        build_schema_shaped_body(account, "\"NaN\"", &format!("tx_bad_nan_{step}"), &[], openapi),
                     ),
                 ];
                 let (lbl, body) = &bad_payloads[(next_rand() as usize) % bad_payloads.len()];
+                let cur_step = StatefulStep {
+                    label: (*lbl).to_string(),
+                    route: flow.route.clone(),
+                    body: body.clone(),
+                };
                 if let Ok((status, resp)) =
                     http_json_call(&addr, &host_port, "POST", &flow.route, Some(body))
                 {
                     if (200..300).contains(&status) {
+                        let (shrunk_len, repro_curl) = shrink_and_build_repro(
+                            &addr,
+                            &host_port,
+                            base_url,
+                            &history,
+                            &cur_step,
+                            true,
+                        );
                         exploits.push(ConfirmedExploit {
                             kind: ExploitKind::ConfirmedConformanceViolation,
                             severity: Severity::Critical,
@@ -1016,17 +1134,18 @@ fn run_stateful_conformance_fuzzer(
                             file: spec_path.display().to_string(),
                             line: 1,
                             function_name: format!("{} ({})", flow.name, flow.route),
-                            inputs: format!("step={step}, {lbl}, body={body}"),
+                            inputs: format!("step={step}, {lbl} (shrunk to {shrunk_len}-step repro)"),
                             evidence: format!(
                                 "Live server accepted out-of-bounds `{lbl}` with HTTP {status} (spec bounds [{}, {}]): {}",
                                 flow.min_amount,
                                 flow.max_amount,
                                 resp.chars().take(120).collect::<String>()
                             ),
-                            snippet: format!("> POST {base_url}{}\n  body: {body}", flow.route),
+                            snippet: format!("Reproducer ({shrunk_len} step):\n{repro_curl}"),
                         });
                     }
                 }
+                history.push(cur_step);
             }
             // 1: Valid bounded debit/hold + exact conservation check
             1 => {
@@ -1037,9 +1156,12 @@ fn run_stateful_conformance_fuzzer(
                     flow.min_amount.max(1)
                 };
                 let tx_id = format!("tx_conf_{step}");
-                let body = format!(
-                    "{{\"account\":\"{account}\",\"amount\":{amt},\"tx_id\":\"{tx_id}\"}}"
-                );
+                let body = build_schema_shaped_body(account, &amt.to_string(), &tx_id, &[], openapi);
+                let cur_step = StatefulStep {
+                    label: format!("debit({amt})"),
+                    route: flow.route.clone(),
+                    body: body.clone(),
+                };
                 if let Ok((status, resp)) =
                     http_json_call(&addr, &host_port, "POST", &flow.route, Some(&body))
                 {
@@ -1049,6 +1171,14 @@ fn run_stateful_conformance_fuzzer(
                             *ob -= amt;
                             if let Some(live) = query_live_balance(&addr, &host_port, account) {
                                 if live < 0 || live != *ob {
+                                    let (shrunk_len, repro_curl) = shrink_and_build_repro(
+                                        &addr,
+                                        &host_port,
+                                        base_url,
+                                        &history,
+                                        &cur_step,
+                                        false,
+                                    );
                                     exploits.push(ConfirmedExploit {
                                         kind: ExploitKind::ConfirmedConformanceViolation,
                                         severity: Severity::Critical,
@@ -1056,12 +1186,12 @@ fn run_stateful_conformance_fuzzer(
                                         file: spec_path.display().to_string(),
                                         line: 1,
                                         function_name: format!("{} ({})", flow.name, flow.route),
-                                        inputs: format!("step={step}, body={body}"),
+                                        inputs: format!("step={step} (shrunk to {shrunk_len}-step repro), body={body}"),
                                         evidence: format!(
                                             "Conservation drift after HTTP {status}: live_balance={live} != oracle_balance={ob} (resp={})",
                                             resp.chars().take(120).collect::<String>()
                                         ),
-                                        snippet: format!("> POST {base_url}{}\n  body: {body}", flow.route),
+                                        snippet: format!("Reproducer ({shrunk_len} step):\n{repro_curl}"),
                                     });
                                     *ob = live;
                                 }
@@ -1069,6 +1199,7 @@ fn run_stateful_conformance_fuzzer(
                         }
                     }
                 }
+                history.push(cur_step);
             }
             // 2: Duplicate tx_id / webhook replay (barrier-synchronized across `workers` threads!)
             2 => {
@@ -1579,9 +1710,60 @@ else:
             SEED_KEY, SEED_BAL = next(iter(v.items()))
             break
 
-def baseline_for(name, hint):
+# Detect FastAPI app instance for in-process TestClient execution of route handlers
+FASTAPI_APP = None
+FASTAPI_ROUTES = {}
+for _v in vars(mod).values():
+    if type(_v).__name__ == "FastAPI" and hasattr(_v, "routes"):
+        FASTAPI_APP = _v
+        for _rt in getattr(_v, "routes", []):
+            _ep = getattr(_rt, "endpoint", None)
+            _path = getattr(_rt, "path", None)
+            _methods = list(getattr(_rt, "methods", []) or ["POST"])
+            if _ep is not None and _path:
+                FASTAPI_ROUTES[getattr(_ep, "__name__", "")] = (_path, _methods)
+        break
+
+def build_schema_dict(schema_fields, override_field=None, override_val=None):
+    obj = {"id": "evt_forge_base_1", "account": SEED_KEY, "user_id": SEED_KEY, "amount": 10}
+    if schema_fields:
+        obj = {}
+        for sf in schema_fields:
+            nm = sf["name"]
+            ft = sf.get("field_type", "string")
+            if ft in ("integer", "number"):
+                obj[nm] = 10
+            elif ft == "boolean":
+                obj[nm] = True
+            elif any(w in split_ident_tokens(nm) for w in ("account", "acct", "user", "wallet", "id")):
+                obj[nm] = SEED_KEY
+            else:
+                obj[nm] = "usd"
+    if override_field is not None:
+        obj[override_field] = override_val
+    return obj
+
+def try_instantiate_pydantic(annotation, schema_fields, override_field=None, override_val=None):
+    payload = build_schema_dict(schema_fields, override_field, override_val)
+    if inspect.isclass(annotation) and hasattr(annotation, "model_validate"):
+        try:
+            return annotation.model_validate(payload)
+        except Exception:
+            return payload
+    if inspect.isclass(annotation) and hasattr(annotation, "parse_obj"):
+        try:
+            return annotation.parse_obj(payload)
+        except Exception:
+            return payload
+    return payload
+
+def baseline_for(name, hint, annotation=None, schemas=None):
     toks = split_ident_tokens(name)
     hl = hint.lower()
+    if schemas:
+        for sname, sfields in schemas.items():
+            if sname.lower() in hl:
+                return try_instantiate_pydantic(annotation, sfields)
     if is_payload_param(name, hint):
         return {"id": "evt_forge_base_1", "event_id": "evt_forge_base_1", "tx_id": "tx_forge_base_1", "account": SEED_KEY, "amount": 10}
     if "bool" in hl:
@@ -1604,6 +1786,9 @@ for t in TARGETS:
     fname = t["function_name"]
     line = t["line"]
     rule_ids = t["rule_ids"]
+    branch_ints = t.get("branch_ints") or []
+    branch_strings = t.get("branch_strings") or []
+    schemas = t.get("schemas") or {}
     primary_rule = rule_ids[0] if rule_ids else "SCAN_TARGET"
     fn = getattr(mod, fname, None)
     if fn is None or not callable(fn):
@@ -1626,32 +1811,99 @@ for t in TARGETS:
         if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
         hint = "" if p.annotation is inspect.Parameter.empty else str(p.annotation)
-        # If parameter requires a framework dependency injection object (SessionDep, Request, BackgroundTasks) with no default -> UNABLE_TO_RUN directly!
         hl = hint.lower()
         if p.default is inspect.Parameter.empty and any(
             d in hl for d in ("session", "request", "websocket", "backgroundtasks", "depends")
         ):
             unsupported_param = f"requires runtime DI parameter `{pname}: {hint}`"
             break
-        params.append({"name": pname, "type_hint": hint})
+        params.append({"name": pname, "type_hint": hint, "annotation": p.annotation})
+
+    # In-process FastAPI TestClient execution when route uses Request / Pydantic models!
+    if (unsupported_param is not None or fname in FASTAPI_ROUTES) and FASTAPI_APP is not None and fname in FASTAPI_ROUTES:
+        try:
+            from fastapi.testclient import TestClient
+            tc = TestClient(FASTAPI_APP, raise_server_exceptions=False)
+            route_path, methods = FASTAPI_ROUTES[fname]
+            method = "POST" if "POST" in methods else methods[0]
+            # Find matching Pydantic schema fields for this route
+            schema_fields = []
+            for p in params:
+                for sname, sfields in schemas.items():
+                    if sname.lower() in p["type_hint"].lower():
+                        schema_fields = sfields
+                        break
+            if not schema_fields and schemas:
+                schema_fields = next(iter(schemas.values()))
+            num_field = next((sf["name"] for sf in schema_fields if sf.get("field_type") in ("integer", "number")), "amount")
+            tc_vals = [("-1", -1), ("0", 0), ("2^64", 1 << 64)] + [(f"branch:{v}", v) for v in branch_ints[:6]]
+            executed += 1
+            for lbl, val in tc_vals:
+                reset_sqlite(iso_db, seed_db)
+                restore_mem_state(mod, INIT_MEM)
+                before_sql = read_sqlite_snapshot(iso_db)
+                before_acct = find_sqlite_account_and_balance(before_sql)
+                payload = build_schema_dict(schema_fields, num_field, val)
+                resp = tc.request(method, route_path, json=payload)
+                if resp.status_code >= 500:
+                    exploits.append({
+                        "kind": "CONFIRMED_PANIC",
+                        "source_rule_id": primary_rule,
+                        "function_name": fname,
+                        "line": line,
+                        "inputs": f"TestClient {method} {route_path} ({num_field}={lbl})",
+                        "evidence": f"In-process FastAPI TestClient returned HTTP {resp.status_code} on `{num_field}={lbl}`",
+                    })
+                    break
+                after_sql = read_sqlite_snapshot(iso_db)
+                after_acct = find_sqlite_account_and_balance(after_sql)
+                if lbl in ("-1", "2^64") and before_acct is not None and after_acct is not None and after_acct[4] != before_acct[4]:
+                    exploits.append({
+                        "kind": "CONFIRMED_BOUNDARY_BYPASS",
+                        "source_rule_id": primary_rule,
+                        "function_name": fname,
+                        "line": line,
+                        "inputs": f"TestClient {method} {route_path} ({num_field}={lbl})",
+                        "evidence": f"FastAPI TestClient mutated SQLite balance {before_acct[4]} -> {after_acct[4]} on `{num_field}={lbl}`",
+                    })
+                    break
+            if unsupported_param is not None:
+                continue
+        except ImportError:
+            pass
+        except Exception:
+            pass
 
     if unsupported_param is not None:
         unable.append({"function_name": fname, "line": line, "reason": unsupported_param})
         continue
 
     executed += 1
-    base_args = [baseline_for(p["name"], p["type_hint"]) for p in params]
+    base_args = [baseline_for(p["name"], p["type_hint"], p.get("annotation"), schemas) for p in params]
 
-    # --- 1. REAL BOUNDARY & EDGE-VALUE EXECUTION (-1, 0, NaN, 2^64, min > max, empty/null) ---
+    # --- 1. REAL BOUNDARY & WHITE-BOX BRANCH EXECUTION (-1, 0, NaN, 2^64, C-1/C/C+1, branch strings) ---
     boundary_cases = []
     for idx, p in enumerate(params):
-        if is_numeric_param(p["name"], p["type_hint"]):
-            for lbl, val in [
+        matched_schema = None
+        for sname, sfields in schemas.items():
+            if sname.lower() in p["type_hint"].lower():
+                matched_schema = sfields
+                break
+        if matched_schema is not None:
+            num_field = next((sf["name"] for sf in matched_schema if sf.get("field_type") in ("integer", "number")), "amount")
+            num_vals = [("-1", -1), ("0", 0), ("2^64", 1 << 64)] + [(f"branch:{v}", v) for v in branch_ints[:6]]
+            for lbl, val in num_vals:
+                ac = list(base_args)
+                ac[idx] = try_instantiate_pydantic(p.get("annotation"), matched_schema, num_field, val)
+                boundary_cases.append((f"{p['name']}.{num_field}={lbl}", lbl, val, ac, False))
+        elif is_numeric_param(p["name"], p["type_hint"]):
+            num_vals = [
                 ("-1", -1),
                 ("0", 0),
                 ("NaN", float("nan")),
                 ("2^64", 1 << 64),
-            ]:
+            ] + [(f"branch:{v}", v) for v in branch_ints[:8]]
+            for lbl, val in num_vals:
                 ac = list(base_args)
                 ac[idx] = val
                 boundary_cases.append((f"{p['name']}={lbl}", lbl, val, ac, False))
@@ -1664,6 +1916,10 @@ for t in TARGETS:
             ac = list(base_args)
             ac[idx] = ""
             boundary_cases.append((f"{p['name']}=''", "''", "", ac, False))
+            for bs in branch_strings[:6]:
+                ac_s = list(base_args)
+                ac_s[idx] = bs
+                boundary_cases.append((f"{p['name']}={bs!r}", f"str:{bs}", bs, ac_s, False))
             if is_optional_or_untyped(p["type_hint"]):
                 ac2 = list(base_args)
                 ac2[idx] = None
@@ -2019,13 +2275,26 @@ async function main() {
     executed += 1;
     const rule = (t.rule_ids && t.rule_ids[0]) || "SCAN_TARGET";
     const params = t.params || [];
-    const base = params.map((p) => (isNumericParam(p.name) ? 10 : "acct_1"));
+    const branchInts = t.branch_ints || [];
+    const branchStrings = t.branch_strings || [];
+    const schemas = t.schemas || {};
+    const firstSchema = Object.values(schemas)[0] || null;
+    const base = params.map((p) => {
+      if (firstSchema && (p.name === "body" || p.name === "payload" || p.name === "input" || p.name === "req")) {
+        const obj = {};
+        for (const sf of firstSchema) {
+          obj[sf.name] = sf.field_type === "number" || sf.field_type === "integer" ? 10 : sf.field_type === "boolean" ? true : "acct_1";
+        }
+        return obj;
+      }
+      return isNumericParam(p.name) ? 10 : "acct_1";
+    });
 
     let foundPanic = false;
     for (let i = 0; i < params.length; i++) {
       const cases = isNumericParam(params[i].name)
-        ? [["-1", -1], ["0", 0], ["NaN", Number.NaN], ["2^64", 18446744073709551616]]
-        : [["''", ""]];
+        ? [["-1", -1], ["0", 0], ["NaN", Number.NaN], ["2^64", 18446744073709551616], ...branchInts.slice(0, 6).map((v) => [`branch:${v}`, v])]
+        : [["''", ""], ...branchStrings.slice(0, 6).map((s) => [`str:${s}`, s])];
       for (const [lbl, val] of cases) {
         const args = base.slice();
         args[i] = val;

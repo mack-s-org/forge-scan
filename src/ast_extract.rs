@@ -299,7 +299,11 @@ fn extract_functions_recursive(
     {
         if let Some(callee_node) = node.child_by_field_name("function") {
             let callee = normalize_callee(node_text(callee_node, bytes));
-            if let Some(reg_kind) = classify_js_registration_call(&callee) {
+            let reg_args_text = node
+                .child_by_field_name("arguments")
+                .map(|a| node_text(a, bytes))
+                .unwrap_or("");
+            if let Some(reg_kind) = classify_js_registration_call(&callee, reg_args_text) {
                 if let Some(args_node) = node.child_by_field_name("arguments") {
                     let mut label = callee.clone();
                     let mut handler_fn: Option<Node<'_>> = None;
@@ -314,6 +318,36 @@ fn extract_functions_recursive(
                             "arrow_function" | "function_expression" | "function"
                         ) {
                             handler_fn = Some(child);
+                        } else if child.kind() == "object" && handler_fn.is_none() {
+                            // Support `Bun.serve({ fetch(req) { ... } })` / `Deno.serve({ handler(req) { ... } })`
+                            let mut obj_cur = child.walk();
+                            for prop in child.children(&mut obj_cur) {
+                                let pk = prop.kind();
+                                if pk == "method_definition" {
+                                    let mname = prop
+                                        .child_by_field_name("name")
+                                        .map(|n| node_text(n, bytes))
+                                        .unwrap_or("");
+                                    if matches!(mname, "fetch" | "handler" | "request") {
+                                        handler_fn = Some(prop);
+                                    }
+                                } else if pk == "pair" {
+                                    let ktxt = prop
+                                        .child_by_field_name("key")
+                                        .map(|n| node_text(n, bytes).trim_matches(|c| c == '"' || c == '\''))
+                                        .unwrap_or("");
+                                    if matches!(ktxt, "fetch" | "handler" | "request") {
+                                        if let Some(v) = prop.child_by_field_name("value") {
+                                            if matches!(
+                                                v.kind(),
+                                                "arrow_function" | "function_expression" | "function"
+                                            ) {
+                                                handler_fn = Some(v);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some(fn_node) = handler_fn {
@@ -506,7 +540,7 @@ fn extract_functions_recursive(
     }
 }
 
-fn classify_js_registration_call(callee: &str) -> Option<EntrypointKind> {
+fn classify_js_registration_call(callee: &str, args_text: &str) -> Option<EntrypointKind> {
     let lower = callee.to_ascii_lowercase();
     if lower.ends_with(".tool")
         || lower.ends_with(".registertool")
@@ -514,6 +548,20 @@ fn classify_js_registration_call(callee: &str) -> Option<EntrypointKind> {
         || lower.ends_with(".addtool")
     {
         return Some(EntrypointKind::AiTool);
+    }
+    if lower == "createserver"
+        || lower.ends_with(".createserver")
+        || lower == "bun.serve"
+        || lower == "deno.serve"
+        || lower.ends_with(".createsecureserver")
+    {
+        return Some(EntrypointKind::HttpRoute);
+    }
+    if lower.ends_with(".on") {
+        let trimmed = args_text.trim_start_matches('(').trim_start();
+        if trimmed.starts_with("\"request\"") || trimmed.starts_with("'request'") {
+            return Some(EntrypointKind::HttpRoute);
+        }
     }
     if (lower.ends_with(".post")
         || lower.ends_with(".put")
@@ -560,9 +608,9 @@ fn analyze_function_node(
     let body_text = node_text(fn_node, bytes);
     let params = extract_params(fn_node, bytes, lang);
 
-    // Detect entrypoints from decorators, file path conventions, and function name
+    // Detect entrypoints from decorators, file path conventions, parameter types, and function name
     let (entrypoints, entrypoint_label, ai_tool_framework, is_read_only_http_get, is_auth_or_health_route) =
-        detect_entrypoints(&name, decorators, rel_path, lang, is_server_action);
+        detect_entrypoints(&name, decorators, &params, body_text, rel_path, lang, is_server_action);
 
     // Walk AST inside function for calls, env accesses, silent catches, float math, TOCTOU, injections
     let mut calls = Vec::new();
@@ -601,7 +649,7 @@ fn analyze_function_node(
         has_file_forge_wrapper || contains_any_symbol(body_text, &catalog.verified_wrappers.symbols);
     let has_numeric_clamp = detect_numeric_clamp(body_text);
 
-    // Check indirect prompt-to-tool taint
+    // Check indirect prompt-to-tool taint (SDK calls AND raw HTTP AI API calls)
     let has_llm_tool_binding = calls.iter().any(|c| {
         let low = c.callee.to_ascii_lowercase();
         let is_llm = low.contains("completions.create")
@@ -610,10 +658,14 @@ fn analyze_function_node(
             || low.contains("generatetext")
             || low.contains("streamtext")
             || low.contains("bind_tools")
-            || low.ends_with("agent");
+            || low.ends_with("agent")
+            || c.sink_match
+                .as_ref()
+                .is_some_and(|m| m.category == SinkCategory::PaidLlmApi);
         is_llm
             && (c.args_text.contains("tools=")
                 || c.args_text.contains("tools:")
+                || c.args_text.contains("\"tools\"")
                 || c.args_text.contains("functions=")
                 || low.contains("bind_tools"))
     });
@@ -1001,7 +1053,11 @@ fn walk_body_ast(
         {
             if let Some(callee_node) = node.child_by_field_name("function") {
                 let callee = normalize_callee(node_text(callee_node, bytes));
-                if classify_js_registration_call(&callee).is_some() {
+                let reg_args = node
+                    .child_by_field_name("arguments")
+                    .map(|a| node_text(a, bytes))
+                    .unwrap_or("");
+                if classify_js_registration_call(&callee, reg_args).is_some() {
                     return;
                 }
             }
@@ -1196,7 +1252,19 @@ fn inspect_ast_node(
         && is_noop_js_catch(&args_text)
     {
         let full_text = node_text(node, bytes);
-        if classify_sink_call(full_text, full_text, lang, imports_joined, catalog).is_some() {
+        if classify_sink_call(
+            full_text,
+            full_text,
+            full_text,
+            false,
+            true,
+            lang,
+            imports_joined,
+            source,
+            catalog,
+        )
+        .is_some()
+        {
             let (matched_code, snippet) = extract_snippet(source, line);
             local_findings.push(Finding {
                 rule_id: "SILENT_ERROR_SWALLOW".to_string(),
@@ -1256,14 +1324,31 @@ fn inspect_ast_node(
         }
     }
 
+    let first_arg_node = extract_first_arg_node(args_node);
+    let first_arg_text = first_arg_node
+        .map(|n| node_text(n, bytes))
+        .unwrap_or(&args_text);
+
     // Classify critical sink
-    let sink_match = classify_sink_call(&raw_callee, &args_text, lang, imports_joined, catalog);
+    let sink_match = classify_sink_call(
+        &raw_callee,
+        &args_text,
+        first_arg_text,
+        is_first_arg_literal,
+        has_dynamic_arg,
+        lang,
+        imports_joined,
+        source,
+        catalog,
+    );
 
     // Classic injections & dynamic escape checks (AST-verified, zero comment noise)
     check_injection_call(
         &raw_callee,
         &args_text,
         args_node,
+        first_arg_node,
+        bytes,
         has_dynamic_arg,
         is_first_arg_literal,
         line,
@@ -1286,7 +1371,20 @@ fn inspect_ast_node(
 }
 
 fn normalize_callee(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join("")
+    let trimmed = raw.trim();
+    let without_await = trimmed
+        .strip_prefix("await ")
+        .or_else(|| trimmed.strip_prefix("await\t"))
+        .or_else(|| trimmed.strip_prefix("await\n"))
+        .unwrap_or(trimmed);
+    // Also strip TypeScript generic type arguments `<VersionRow>` from callee names
+    let no_ws: String = without_await.split_whitespace().collect::<Vec<_>>().join("");
+    if let Some(lt) = no_ws.find('<') {
+        if no_ws.ends_with('>') {
+            return no_ws[..lt].to_string();
+        }
+    }
+    no_ws
 }
 
 fn extract_params(fn_node: Node<'_>, bytes: &[u8], lang: Language) -> Vec<ParamInfo> {
@@ -1375,6 +1473,8 @@ fn extract_params(fn_node: Node<'_>, bytes: &[u8], lang: Language) -> Vec<ParamI
 fn detect_entrypoints(
     name: &str,
     decorators: &[String],
+    params: &[ParamInfo],
+    body_text: &str,
     rel_path: &str,
     lang: Language,
     is_server_action: bool,
@@ -1492,6 +1592,38 @@ fn detect_entrypoints(
                 kinds.push(EntrypointKind::HttpRoute);
             }
             label = format!("ServerAction {name}");
+        } else {
+            // Raw node:http / Bun / Deno / custom router handlers:
+            // (req: IncomingMessage, res: ServerResponse) OR req.url / pathname.startsWith("/v1/...") dispatch
+            let has_http_param_types = params.iter().any(|p| {
+                let th = p.type_hint.to_ascii_lowercase();
+                th.contains("incomingmessage")
+                    || th.contains("serverresponse")
+                    || th.contains("http2serverrequest")
+                    || th.contains("nextrequest")
+            });
+            let has_req_res_names = params
+                .iter()
+                .any(|p| matches!(p.name.as_str(), "req" | "request"))
+                && params
+                    .iter()
+                    .any(|p| matches!(p.name.as_str(), "res" | "response" | "reply"));
+            let dispatches_http_routes = body_text.contains("req.url")
+                || body_text.contains("request.url")
+                || body_text.contains("url.pathname")
+                || body_text.contains("pathname.startsWith")
+                || (body_text.contains("req.method") && body_text.contains("/v1/"));
+            let returns_http_handler = (body_text.contains("IncomingMessage")
+                && body_text.contains("ServerResponse"))
+                && dispatches_http_routes;
+            if has_http_param_types || (has_req_res_names && dispatches_http_routes) || returns_http_handler {
+                if !kinds.contains(&EntrypointKind::HttpRoute) {
+                    kinds.push(EntrypointKind::HttpRoute);
+                }
+                if label.is_empty() {
+                    label = format!("HTTP {name} ({rel_path})");
+                }
+            }
         }
     }
 
@@ -1613,6 +1745,74 @@ fn extract_quoted_inner(s: &str) -> Option<String> {
     None
 }
 
+fn extract_first_arg_node(args_node: Option<Node<'_>>) -> Option<Node<'_>> {
+    let anode = args_node?;
+    if anode.kind() == "template_string" {
+        return Some(anode);
+    }
+    let mut cursor = anode.walk();
+    for child in anode.children(&mut cursor) {
+        let k = child.kind();
+        if k == "(" || k == ")" || k == "," {
+            continue;
+        }
+        return Some(child);
+    }
+    None
+}
+
+fn is_static_string_literal_node(node: Node<'_>, bytes: &[u8], lang: Language) -> bool {
+    let k = node.kind();
+    let txt = node_text(node, bytes);
+    match lang {
+        Language::Python => {
+            if k == "string" && !txt.starts_with("f\"") && !txt.starts_with("f'") && !txt.starts_with("rf") {
+                return true;
+            }
+            if k == "list" || k == "tuple" {
+                let mut cur = node.walk();
+                let mut count = 0;
+                for ch in node.children(&mut cur) {
+                    let ck = ch.kind();
+                    if matches!(ck, "[" | "]" | "(" | ")" | ",") {
+                        continue;
+                    }
+                    count += 1;
+                    if !is_static_string_literal_node(ch, bytes, lang) {
+                        return false;
+                    }
+                }
+                return count > 0;
+            }
+            false
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            if k == "string" || (k == "template_string" && !txt.contains("${")) {
+                return true;
+            }
+            if k == "array" {
+                let mut cur = node.walk();
+                let mut count = 0;
+                for ch in node.children(&mut cur) {
+                    let ck = ch.kind();
+                    if matches!(ck, "[" | "]" | ",") {
+                        continue;
+                    }
+                    count += 1;
+                    if !is_static_string_literal_node(ch, bytes, lang) {
+                        return false;
+                    }
+                }
+                return count > 0;
+            }
+            false
+        }
+        Language::Rust => k == "string_literal",
+        Language::Go => k == "interpreted_string_literal" || k == "raw_string_literal",
+        _ => false,
+    }
+}
+
 fn inspect_call_args(args_node: Option<Node<'_>>, bytes: &[u8], lang: Language) -> (bool, bool) {
     let Some(anode) = args_node else {
         return (false, false);
@@ -1627,21 +1827,12 @@ fn inspect_call_args(args_node: Option<Node<'_>>, bytes: &[u8], lang: Language) 
         if k == "(" || k == ")" || k == "," {
             continue;
         }
-        let txt = node_text(child, bytes);
-        let is_lit = match lang {
-            Language::Python => k == "string" && !txt.starts_with("f\"") && !txt.starts_with("f'"),
-            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-                k == "string" || (k == "template_string" && !txt.contains("${"))
-            }
-            Language::Rust => k == "string_literal",
-            Language::Go => k == "interpreted_string_literal" || k == "raw_string_literal",
-            _ => false,
-        };
+        let is_lit = is_static_string_literal_node(child, bytes, lang);
         if !seen_first {
             seen_first = true;
             first_arg_literal = is_lit;
         }
-        if contains_dynamic_string_or_var(child, bytes, lang) {
+        if !is_lit && contains_dynamic_string_or_var(child, bytes, lang) {
             has_dynamic = true;
         }
     }
@@ -1702,11 +1893,16 @@ fn contains_dynamic_string_or_var(node: Node<'_>, bytes: &[u8], lang: Language) 
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_sink_call(
     callee: &str,
     args_text: &str,
+    first_arg_text: &str,
+    is_first_arg_literal: bool,
+    _has_dynamic_arg: bool,
     lang: Language,
     imports_joined: &str,
+    source: &str,
     catalog: &SinkCatalog,
 ) -> Option<MatchedSink> {
     let clow = callee.to_ascii_lowercase();
@@ -1714,6 +1910,121 @@ fn classify_sink_call(
     // Exclude harmless Stripe webhook signature verification from money-movement sinks
     if clow.contains("webhooks.construct") || clow.contains("webhook.construct") {
         return None;
+    }
+
+    // Ignore 100% static compile-time literal shell commands (e.g. `execSync("git rev-parse --short HEAD")`)
+    let is_shell_call = clow == "execsync"
+        || clow == "child_process.exec"
+        || clow == "child_process.execsync"
+        || clow == "os.system"
+        || clow == "os.popen"
+        || clow.starts_with("subprocess.");
+    if is_shell_call && is_first_arg_literal {
+        return None;
+    }
+
+    // Postgres / SQL client sinks (`tx.query`, `client.query`, `pool.query`, `db.query`, `this.#sql.query`, `sql` tagged templates)
+    let is_pg_query = clow == "tx.query"
+        || clow == "client.query"
+        || clow == "pool.query"
+        || clow == "db.query"
+        || clow == "sql.query"
+        || clow.ends_with(".#sql.query")
+        || clow.ends_with(".sql.query")
+        || clow.ends_with("pool.query")
+        || clow.ends_with("client.query")
+        || clow.ends_with("tx.query");
+    if is_pg_query {
+        let up = first_arg_text.to_ascii_uppercase();
+        let is_mutation_sql = up.contains("INSERT ")
+            || up.contains("UPDATE ")
+            || up.contains("DELETE ")
+            || up.contains("DROP ")
+            || up.contains("ALTER ")
+            || up.contains("TRUNCATE ")
+            || up.contains("CREATE TABLE")
+            || !is_first_arg_literal;
+        let is_trivial_read = up.contains("SELECT 1")
+            || (up.contains("SELECT ")
+                && !up.contains("INSERT ")
+                && !up.contains("UPDATE ")
+                && !up.contains("DELETE ")
+                && is_first_arg_literal);
+        if is_mutation_sql && !is_trivial_read {
+            return Some(MatchedSink {
+                rule_id: "SINK_DB_ORM_MUTATION".to_string(),
+                category: SinkCategory::DbMutation,
+                domain: DomainPack::WebAuthSupabase,
+                severity: Severity::High,
+                is_upsert_only: up.contains("ON CONFLICT"),
+            });
+        }
+        return None;
+    }
+
+    // S3 / SigV4 object storage mutations (`putObject`, `deleteObject`, `s3-sigv4` PUT/DELETE)
+    let is_s3_mutation = clow.ends_with("putobject")
+        || clow.ends_with("deleteobject")
+        || clow.ends_with("deleteobjects")
+        || clow == "new putobjectcommand"
+        || clow == "new deleteobjectcommand"
+        || (clow.contains("sigv4")
+            && (args_text.to_ascii_uppercase().contains("\"PUT\"")
+                || args_text.to_ascii_uppercase().contains("'PUT'")
+                || args_text.to_ascii_uppercase().contains("\"DELETE\"")
+                || args_text.to_ascii_uppercase().contains("'DELETE'")));
+    if is_s3_mutation {
+        return Some(MatchedSink {
+            rule_id: "SINK_STORAGE_MUTATION".to_string(),
+            category: SinkCategory::DbMutation,
+            domain: DomainPack::WebAuthSupabase,
+            severity: Severity::High,
+            is_upsert_only: false,
+        });
+    }
+
+    // Raw HTTP AI API calls (`fetch`/`axios`/`httpx`/`requests` to OpenAI/Anthropic/Gemini endpoints)
+    let is_raw_http_client = matches!(
+        clow.as_str(),
+        "fetch"
+            | "globalthis.fetch"
+            | "window.fetch"
+            | "fetchimpl"
+            | "axios"
+            | "axios.post"
+            | "httpx.post"
+            | "requests.post"
+            | "undici.request"
+    ) || clow.ends_with(".fetch");
+    if is_raw_http_client {
+        let alow = args_text.to_ascii_lowercase();
+        let direct_ai_url = alow.contains("api.openai.com")
+            || alow.contains("/v1/responses")
+            || alow.contains("/v1/chat/completions")
+            || alow.contains("api.anthropic.com")
+            || alow.contains("/v1/messages")
+            || alow.contains("generativelanguage.googleapis.com");
+        let file_ai_provider = (source.contains("api.openai.com")
+            || source.contains("/v1/responses")
+            || source.contains("api.anthropic.com")
+            || source.contains("generativelanguage.googleapis.com"))
+            && (alow.contains("url")
+                || alow.contains("endpoint")
+                || alow.contains("openai")
+                || alow.contains("anthropic")
+                || alow.contains("responses")
+                || alow.contains("messages")
+                || alow.contains("x-api-key")
+                || alow.contains("authorization"));
+        if direct_ai_url || file_ai_provider {
+            return Some(MatchedSink {
+                rule_id: "SINK_PAID_LLM_API".to_string(),
+                category: SinkCategory::PaidLlmApi,
+                domain: DomainPack::AiMcpAgent,
+                severity: Severity::High,
+                is_upsert_only: false,
+            });
+        }
     }
 
     // Precision guard for Prisma / Supabase / SQL ORM calls: ONLY mutations, NEVER read-only SELECT/find!
@@ -1904,6 +2215,8 @@ fn check_injection_call(
     callee: &str,
     args_text: &str,
     args_node: Option<Node<'_>>,
+    first_arg_node: Option<Node<'_>>,
+    bytes: &[u8],
     has_dynamic_arg: bool,
     is_first_arg_literal: bool,
     line: usize,
@@ -2015,12 +2328,13 @@ fn check_injection_call(
         });
     }
 
-    // 4. Raw SQL string interpolation
+    // 4. Raw SQL string interpolation (strictly inspects argument 0 — the SQL query string itself!)
     let is_sql_exec = clow.ends_with(".execute")
         || clow.ends_with(".executemany")
         || clow.ends_with("$queryrawunsafe")
         || clow.ends_with("$executerawunsafe")
         || clow.ends_with(".raw")
+        || clow.ends_with(".query")
         || clow == "db.exec"
         || clow == "db.query"
         || clow == "tx.exec"
@@ -2029,7 +2343,9 @@ fn check_injection_call(
         || clow == "client.query"
         || clow == "conn.execute";
 
-    if is_sql_exec && !is_client_component && has_dynamic_sql_interpolation(args_node, args_text, lang)
+    if is_sql_exec
+        && !is_client_component
+        && has_dynamic_sql_interpolation(args_node, first_arg_node, bytes, lang)
     {
         let (matched_code, snippet) = extract_snippet(source, line);
         findings.push(Finding {
@@ -2042,7 +2358,7 @@ fn check_injection_call(
             matched_code,
             snippet,
             attack_vector: "Interpolating variables directly into a SQL statement allows SQL injection to read/modify arbitrary tenant rows or drop tables.".to_string(),
-            rationale: format!("SQL statement passed to `{callee}` uses dynamic string interpolation/concatenation instead of bind parameters."),
+            rationale: format!("SQL statement in argument 0 of `{callee}` uses dynamic string interpolation/concatenation instead of bind parameters."),
             remediation: "Use parameterized prepared statements (`$1`, `?`, `:param`, or Prisma `$queryRaw` tagged templates) for all dynamic values.".to_string(),
             call_chain: vec![format!("{callee} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::DbMutation),
@@ -2050,8 +2366,49 @@ fn check_injection_call(
     }
 }
 
-fn has_dynamic_sql_interpolation(args_node: Option<Node<'_>>, args_text: &str, lang: Language) -> bool {
-    let up = args_text.to_ascii_uppercase();
+fn is_all_caps_const_ident(expr: &str) -> bool {
+    let t = expr.trim();
+    t.len() >= 3
+        && t.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && t.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn has_non_const_template_substitution(node: Node<'_>, bytes: &[u8]) -> bool {
+    if node.kind() == "template_substitution" {
+        let raw = node_text(node, bytes);
+        let inner = raw
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(raw)
+            .trim();
+        return !is_all_caps_const_ident(inner);
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if has_non_const_template_substitution(ch, bytes) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_dynamic_sql_interpolation(
+    args_node: Option<Node<'_>>,
+    first_arg_node: Option<Node<'_>>,
+    bytes: &[u8],
+    lang: Language,
+) -> bool {
+    // Exclude Prisma/Postgres tagged template literals (`$queryRaw` / `sql\`...\``) which bind `${...}` safely!
+    if let Some(anode) = args_node {
+        if anode.kind() == "template_string" {
+            return false;
+        }
+    }
+    let Some(arg0) = first_arg_node else {
+        return false;
+    };
+    let arg0_text = node_text(arg0, bytes);
+    let up = arg0_text.to_ascii_uppercase();
     let has_sql_verb = up.contains("SELECT ")
         || up.contains("INSERT INTO ")
         || up.contains("UPDATE ")
@@ -2061,37 +2418,27 @@ fn has_dynamic_sql_interpolation(args_node: Option<Node<'_>>, args_text: &str, l
         return false;
     }
 
-    // Check specifically for string interpolation/concatenation patterns
-    let dynamic_str = match lang {
+    // Check strictly argument 0 (never bind-parameter arrays in argument 1, and never ALL_CAPS column-list constants!)
+    match lang {
         Language::Python => {
-            args_text.contains("f\"")
-                || args_text.contains("f'")
-                || args_text.contains(".format(")
-                || args_text.contains("\" % ")
-                || args_text.contains("' % ")
-                || args_text.contains("\" + ")
-                || args_text.contains("' + ")
+            arg0_text.contains("f\"")
+                || arg0_text.contains("f'")
+                || arg0_text.contains(".format(")
+                || arg0_text.contains("\" % ")
+                || arg0_text.contains("' % ")
+                || arg0_text.contains("\" + ")
+                || arg0_text.contains("' + ")
         }
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            (args_text.contains('`') && args_text.contains("${"))
-                || args_text.contains("\" + ")
-                || args_text.contains("' + ")
+            has_non_const_template_substitution(arg0, bytes)
+                || arg0_text.contains("\" + ")
+                || arg0_text.contains("' + ")
+                || arg0_text.contains("` + ")
         }
-        Language::Rust => args_text.contains("format!("),
-        Language::Go => args_text.contains("fmt.Sprintf(") || args_text.contains("\" + "),
+        Language::Rust => arg0_text.contains("format!("),
+        Language::Go => arg0_text.contains("fmt.Sprintf(") || arg0_text.contains("\" + "),
         _ => false,
-    };
-
-    if !dynamic_str {
-        return false;
     }
-    // Exclude Prisma tagged template `$queryRaw` (safe), keep `$queryRawUnsafe`!
-    if let Some(anode) = args_node {
-        if anode.kind() == "template_string" {
-            return false;
-        }
-    }
-    true
 }
 
 fn find_silent_catch_line(try_node: Node<'_>, bytes: &[u8], lang: Language) -> Option<usize> {
@@ -2327,6 +2674,21 @@ fn check_toctou_race(
     });
 }
 
+fn is_non_prod_eval_or_test_path(rel_path: &str) -> bool {
+    let p = rel_path.replace('\\', "/").to_ascii_lowercase();
+    p.starts_with("evals/")
+        || p.contains("/evals/")
+        || p.starts_with("training/")
+        || p.contains("/training/")
+        || p.starts_with("benchmarks/")
+        || p.contains("/benchmarks/")
+        || p.starts_with("tests/")
+        || p.contains("/tests/")
+        || p.contains("/__tests__/")
+        || p.contains(".test.")
+        || p.contains(".spec.")
+}
+
 fn check_float_money_dosage(
     fn_node: Node<'_>,
     bytes: &[u8],
@@ -2335,6 +2697,9 @@ fn check_float_money_dosage(
     lang: Language,
     findings: &mut Vec<Finding>,
 ) {
+    if is_non_prod_eval_or_test_path(rel_path) {
+        return;
+    }
     let mut flagged_lines: HashSet<usize> = HashSet::new();
     walk_float_ops(fn_node, bytes, source, rel_path, lang, &mut flagged_lines, findings);
 }
@@ -2420,7 +2785,7 @@ fn is_risky_float_money_expr(expr: &str, line_text: &str, lang: Language, is_flo
     let low = expr.to_ascii_lowercase();
     let line_low = line_text.to_ascii_lowercase();
 
-    // Exclude safe fixed-point / display-only formatting / CSS / UI strings
+    // Exclude safe fixed-point / display-only formatting / CSS / UI strings / LLM token-cost estimators
     if line_low.contains("decimal(")
         || line_low.contains("bigint(")
         || line_low.contains("dinero(")
@@ -2438,6 +2803,18 @@ fn is_risky_float_money_expr(expr: &str, line_text: &str, lang: Language, is_flo
         || line_low.contains("classname")
         || line_low.contains("px")
         || line_low.contains("cents")
+        || line_low.contains("token")
+        || line_low.contains("input_tokens")
+        || line_low.contains("output_tokens")
+        || line_low.contains("cost_per_1m")
+        || line_low.contains("price.in")
+        || line_low.contains("price.out")
+        || line_low.contains("/ 1e6")
+        || line_low.contains("/1e6")
+        || line_low.contains("/ 1_000_000")
+        || line_low.contains("/1_000_000")
+        || line_low.contains("/ 1000000")
+        || line_low.contains("per_million")
     {
         return false;
     }

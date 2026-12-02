@@ -61,17 +61,57 @@ pub fn build_and_analyze_graph(
         let f = &analyses[nref.file_idx].functions[nref.fn_idx];
         let mut linked: HashSet<usize> = HashSet::new();
         for call in &f.calls {
-            let is_method_on_other_receiver = call.callee.contains('.')
-                && !call.callee.starts_with("self.")
-                && !call.callee.starts_with("this.");
-            if is_method_on_other_receiver {
-                continue;
-            }
             let tail = call
                 .callee
                 .rsplit(['.', ':'])
                 .next()
                 .unwrap_or(&call.callee);
+            let is_method_on_other_receiver = call.callee.contains('.')
+                && !call.callee.starts_with("self.")
+                && !call.callee.starts_with("this.");
+            if is_method_on_other_receiver {
+                // Allow high-specificity domain method dispatch (`companion.turn`, `deps.log.append`, `claims.assert`)
+                // strictly within the same package when the method name is non-stdlib and <= 2 defs exist.
+                let is_generic_stdlib = tail.len() < 4
+                    || matches!(
+                        tail,
+                        "push" | "pop" | "map" | "filter" | "slice" | "join" | "split" | "trim"
+                            | "keys" | "values" | "entries" | "find" | "some" | "every" | "includes"
+                            | "indexOf" | "forEach" | "then" | "catch" | "finally" | "write" | "end"
+                            | "close" | "send" | "json" | "text" | "stringify" | "parse" | "test"
+                            | "exec" | "match" | "replace" | "startsWith" | "endsWith" | "toString"
+                            | "valueOf" | "toLowerCase" | "toUpperCase" | "sort" | "reverse"
+                            | "concat" | "assign" | "create" | "from" | "warn" | "error" | "info"
+                            | "debug" | "delete" | "clear" | "next" | "resolve" | "reject" | "format"
+                            | "query" | "execute" | "fetch" | "listen" | "emit" | "once" | "status"
+                    );
+                if is_generic_stdlib {
+                    continue;
+                }
+                if let Some(cands) = by_short_name.get(tail) {
+                    if cands.len() <= 2 {
+                        let src_lang = lang_family(analyses[nref.file_idx].lang);
+                        let src_pkg = monorepo_package(&nref.file_path);
+                        for &dst_id in cands {
+                            let dst_lang = lang_family(analyses[nodes[dst_id].file_idx].lang);
+                            let dst_pkg = monorepo_package(&nodes[dst_id].file_path);
+                            let same_pkg = match (src_pkg, dst_pkg) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => true,
+                            };
+                            if dst_id != src_id
+                                && src_lang == dst_lang
+                                && same_pkg
+                                && linked.insert(dst_id)
+                            {
+                                fwd[src_id].push(dst_id);
+                                rev[dst_id].push(src_id);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
 
             // Prefer same-file match first for high call-graph precision
             if let Some(&dst_id) = by_file_and_name.get(&(nref.file_idx, tail.to_string())) {

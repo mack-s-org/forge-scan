@@ -1,3 +1,6 @@
+use forge_scan::blueprint::{
+    check_forge_yaml_file, format_check_text, format_verify_verifier_text, run_verify_verifier,
+};
 use forge_scan::fuzz::{format_fuzz_text, fuzz_repo, FuzzOptions};
 use forge_scan::init_spec::init_forge_spec;
 use forge_scan::scanner::{format_text_report, scan_repo, ScanOptions};
@@ -7,11 +10,13 @@ use std::process;
 
 fn print_usage() {
     eprintln!(
-        "forge-scan v{} — 100% local-first polyglot sink-first scanner & targeted fuzzer\n\n\
+        "forge-scan v{} — 100% local-first polyglot sink-first scanner, white-box fuzzer & blueprint verifier\n\n\
          USAGE:\n\
            forge-scan scan <dir> [--json] [--strict] [--diff] [--include-tests] [--rules <sinks.toml>] [--max-findings N]\n\
            forge-scan fuzz <dir> [--json] [--strict] [--spec forge.yaml] [--steps N] [--workers N] [--timeout-ms N] [--include-tests] [--url http://127.0.0.1:<port>/...] [--method POST] [--body '<json>']\n\
-           forge-scan init <dir> [--out forge.yaml] [--dry-run] [--llm] [--json]\n",
+           forge-scan init <dir> [--out forge.yaml] [--dry-run] [--llm] [--json]\n\
+           forge-scan check <forge.yaml> [--json]\n\
+           forge-scan verify-verifier [--bundle <dir>] [--custom-trap <forge.yaml>] [--json]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -27,6 +32,8 @@ fn main() {
         "scan" => cmd_scan(&args[2..]),
         "fuzz" => cmd_fuzz(&args[2..]),
         "init" => cmd_init(&args[2..]),
+        "check" => cmd_check(&args[2..]),
+        "verify-verifier" => cmd_verify_verifier(&args[2..]),
         "-h" | "--help" | "help" => print_usage(),
         "-V" | "--version" => println!("forge-scan {}", env!("CARGO_PKG_VERSION")),
         other => {
@@ -362,5 +369,113 @@ fn cmd_init(args: &[String]) {
             eprintln!("forge-scan init error: {e}");
             process::exit(1);
         }
+    }
+}
+
+fn cmd_check(args: &[String]) {
+    let mut spec_path: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                eprintln!("unknown flag: `{other}`");
+                process::exit(2);
+            }
+            path_arg => spec_path = Some(PathBuf::from(path_arg)),
+        }
+    }
+
+    let path = spec_path.unwrap_or_else(|| PathBuf::from("forge.yaml"));
+    let report = match check_forge_yaml_file(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("forge-scan check error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        print!("{}", format_check_text(&report));
+    }
+
+    if !report.passed {
+        process::exit(1);
+    }
+}
+
+fn cmd_verify_verifier(args: &[String]) {
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut custom_trap: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--bundle" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing directory path after --bundle");
+                    process::exit(2);
+                }
+                bundle_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--custom-trap" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing forge.yaml path after --custom-trap");
+                    process::exit(2);
+                }
+                custom_trap = Some(PathBuf::from(&args[i]));
+            }
+            "-h" | "--help" => {
+                print_usage();
+                process::exit(0);
+            }
+            other => {
+                eprintln!("unknown flag: `{other}`");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let report = match run_verify_verifier(bundle_dir.as_deref(), custom_trap.as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("forge-scan verify-verifier error: {e}");
+            process::exit(1);
+        }
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        print!("{}", format_verify_verifier_text(&report));
+    }
+
+    let bundle_ok = report.external_bundle.as_ref().is_none_or(|b| b.passed);
+    let ok = report.control_passed
+        && report.traps_blocked == report.traps_total
+        && report.silicon_receipt.bytes_match
+        && report.silicon_receipt.merkle_inclusion_valid
+        && report.silicon_receipt.merkle_consistency_valid
+        && bundle_ok;
+    if !ok {
+        process::exit(1);
     }
 }

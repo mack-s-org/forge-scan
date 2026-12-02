@@ -1,10 +1,10 @@
 # `forge-scan`
 
-Open-source (`Apache-2.0`), 100% local-first polyglot sink-first codebase scanner, live barrier-synchronized race/boundary fuzzer, and zero-overhead native agent hooks (Claude Code, Cursor, Codex, `pre-commit`).
+Open-source (`Apache-2.0`), 100% local-first polyglot sink-first codebase scanner, white-box boundary/race fuzzer, local `<5 ms` blueprint checker (`check`), 15-trap skeptic red-team harness (`verify-verifier`), and zero-overhead native agent hooks (Claude Code, Cursor, Codex, `pre-commit`).
 
-- **Zero network calls during scanning** (all parsing is local via Rust + `tree-sitter`).
+- **Zero network calls during scanning or verification** (all parsing is local via Rust + `tree-sitter`).
 - **Zero background daemons or MCP bloat** (pure CLI + native hooks).
-- **Fully auditable Rust source** with GitHub SLSA Build Provenance Attestations on every release binary.
+- **Fully auditable Rust source** with GitHub SLSA v1 Build Provenance Attestations on every release binary.
 
 ## Install
 
@@ -29,19 +29,25 @@ gh attestation verify ~/.local/bin/forge-scan -R mack-s-org/forge-scan
 ## Usage
 
 ```sh
-# Polyglot sink-first scan (Python, TypeScript/JS, Rust, Go, SQL, Docker/.env)
+# 1. Polyglot sink-first scan (Python, TypeScript/JS, Rust, Go, SQL, node:http, S3, raw AI HTTP)
 forge-scan scan .
 forge-scan scan . --diff --strict
 forge-scan scan . --json
 
-# Real-execution boundary & 20-worker barrier race fuzzing (loopback only)
+# 2. White-box boundary, schema-aware & 20-worker barrier race fuzzing (loopback only)
 forge-scan fuzz . --workers 20 --url http://127.0.0.1:8000/withdraw
 
-# Stateful conformance fuzzing against a forge.yaml spec
+# 3. Stateful conformance fuzzing against forge.yaml with delta-debugging curl reproducers
 forge-scan fuzz . --spec forge.yaml --url http://127.0.0.1:8000 --steps 20 --workers 20
 
-# Draft a starter forge.yaml from discovered critical sinks
+# 4. Draft starter forge.yaml rules & run <5 ms local structural check + 3-step counterexample trace
 forge-scan init .
+forge-scan check forge.yaml
+
+# 5. Red-team the verifier live with 15 adversarial sabotage traps + 1,968-byte ARM64 receipt & RFC 6962 Merkle check
+forge-scan verify-verifier
+forge-scan verify-verifier --custom-trap ./broken-forge.yaml
+forge-scan verify-verifier --bundle ./dist/my_service
 ```
 
 ## Native Agent Hooks
@@ -62,10 +68,13 @@ cp ~/.local/share/forge-scan/plugins/hooks/pre-commit .git/hooks/pre-commit && c
 
 ## Codebase Layout
 
-- [src/ast_extract.rs](src/ast_extract.rs) — `tree-sitter` polyglot call-site, guard, and AI/MCP tool extraction (Python, TS/JS, Rust, Go).
+- [src/ast_extract.rs](src/ast_extract.rs) — `tree-sitter` polyglot call-site, `args[0]` SQLi, raw `node:http`/`Bun`/`Deno` entrypoints, Postgres/S3/AI HTTP sinks, and AI/MCP tool extraction.
 - [src/sql_config.rs](src/sql_config.rs) — SQL schema, `.env*`, and `Dockerfile`/`docker-compose` auditing.
-- [src/graph.rs](src/graph.rs) — Deterministic sink-first reverse call graph and blast-radius tracing.
-- [src/fuzz.rs](src/fuzz.rs) — Isolated real-execution boundary (`-1`, `0`, `NaN`, `2^64`) and barrier-synchronized race fuzzer (strictly refuses non-loopback targets).
+- [src/graph.rs](src/graph.rs) — Deterministic sink-first reverse call graph and cross-file entrypoint reachability.
+- [src/whitebox.rs](src/whitebox.rs) — `tree-sitter` branch constant (`C-1/C/C+1`) & literal extraction, Pydantic/Zod/TS interface schemas, and loopback OpenAPI discovery.
+- [src/fuzz.rs](src/fuzz.rs) — Isolated real-execution boundary, FastAPI `TestClient`, barrier race fuzzer, and delta-debugging `curl` reproducer shrinker.
+- [src/blueprint.rs](src/blueprint.rs) — `<5 ms` big-int Kirchhoff conservation, Tarjan SCC cycle check, bounded BFS 3-step counterexamples, and 15-trap `verify-verifier`.
+- [src/sample_receipt.rs](src/sample_receipt.rs) — Byte-pinned 1,968-byte `clamp16` ARM64 machine-code image, FIPS 180-4 SHA-256, and RFC 6962 Merkle inclusion/consistency verification.
 - [sinks.toml](sinks.toml) — Declarative sink packs (`Commerce/Ledger`, `AI/MCP Agent`, `Web/Auth/Supabase`, `Cyber-Physical/Hardware`).
 - [plugins/](plugins/) — Native Claude Code, Cursor, Codex, and `pre-commit` configurations.
 - [dist/install.sh](dist/install.sh) — POSIX `sh` installer (`set -eu`, SHA-256 verification before extraction).

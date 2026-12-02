@@ -1,10 +1,16 @@
 [package]
 name = "forge-scan"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/mack-s-org/forge-scan"
-description = "Offline local-first polyglot sink-first codebase scanner and targeted fuzzer"
+description = "Offline local-first polyglot sink-first codebase scanner, white-box fuzzer, and blueprint verifier"
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"
 
 [[bin]]
 name = "forge-scan"
