@@ -1,0 +1,390 @@
+# Forge-Scan Declarative Sink & Rule Catalog (Offline, Local-First)
+# Embedded into the forge-scan binary at compile time; can also be overridden via --rules.
+
+[meta]
+version = "1.0"
+description = "Deterministic sink-first catalog for Commerce/Ledger, AI/MCP Agent, Web/Auth/Supabase, and Cyber-Physical/Hardware stacks"
+
+[verified_wrappers]
+symbols = [
+  "forge_relay",
+  "forge_airlock",
+  "forge_call",
+  "forge_verify",
+  "forge_baton",
+  "forge_execute",
+  "forge_hold",
+  "forge_commit",
+  "forge_sdk",
+  "core.hold",
+  "core.guard_tool",
+  "core.relay_execute",
+  "guard_tool",
+  "relay_execute",
+  "ForgeClient",
+  "ForgeAirlock",
+  "ForgeRelay",
+  "verify_baton",
+  "FORGE_RELAY_URL",
+  "FORGE_SIDECAR_URL",
+  "FORGE_SOCKET",
+]
+
+[secrets]
+high_privilege_env = [
+  "STRIPE_SECRET_KEY",
+  "STRIPE_API_KEY",
+  "STRIPE_WEBHOOK_SECRET",
+  "TWILIO_AUTH_TOKEN",
+  "SENDGRID_API_KEY",
+  "RESEND_API_KEY",
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "PLAID_SECRET",
+  "BRAINTREE_PRIVATE_KEY",
+  "PAYPAL_CLIENT_SECRET",
+  "DATABASE_URL",
+  "POSTGRES_URL",
+  "POSTGRES_PRISMA_URL",
+  "DB_PASSWORD",
+  "AWS_SECRET_ACCESS_KEY",
+]
+ai_api_env = [
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "MISTRAL_API_KEY",
+]
+device_paths = [
+  "/dev/tty",
+  "/dev/serial",
+  "/dev/spidev",
+  "/dev/i2c",
+  "/dev/gpiomem",
+  "/dev/can",
+]
+
+[auth_guards]
+symbols = [
+  "getSession",
+  "getServerSession",
+  "getUser",
+  "currentUser",
+  "CurrentUser",
+  "current_user",
+  "CurrentSuperuser",
+  "ActiveUser",
+  "AuthenticatedUser",
+  "AuthUser",
+  "SessionUser",
+  "auth(",
+  "auth.uid()",
+  "requireAuth",
+  "RequireAuth",
+  "require_auth",
+  "require_login",
+  "login_required",
+  "permission_required",
+  "get_current_user",
+  "get_current_active_user",
+  "get_current_superuser",
+  "get_current_active_superuser",
+  "verify_jwt",
+  "verifyToken",
+  "verify_token",
+  "authenticate",
+  "authorize",
+  "checkAuth",
+  "check_auth",
+  "checkPermission",
+  "check_permission",
+  "isAuthenticated",
+  "is_authenticated",
+  "Depends(",
+  "Security(",
+  "HTTPBearer",
+  "OAuth2PasswordBearer",
+  "middleware",
+  "withAuth",
+  "protectedProcedure",
+  "adminProcedure",
+  "authedProcedure",
+  "constructEvent",
+  "construct_event",
+  "verifyWebhook",
+  "verify_webhook",
+  "verifySignature",
+  "verify_signature",
+  "validateRequest",
+  "RequestValidator",
+  "hmac.compare_digest",
+  "timingSafeEqual",
+]
+
+[rate_limit_guards]
+symbols = [
+  "rateLimit",
+  "rate_limit",
+  "ratelimit",
+  "Ratelimit",
+  "RateLimiter",
+  "Limiter",
+  "throttle",
+  "Throttle",
+  "slowapi",
+  "max_tokens",
+  "maxTokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+  "token_budget",
+  "budget_cents",
+  "quota",
+  "check_quota",
+]
+
+[idempotency_guards]
+symbols = [
+  "idempotency_key",
+  "idempotencyKey",
+  "dedup",
+  "dedupe",
+  "already_processed",
+  "processed_events",
+  "processedEvents",
+  "webhook_events",
+  "webhookEvents",
+  "seen_events",
+  "seenEvents",
+  "ON CONFLICT",
+  "INSERT OR IGNORE",
+  "onConflictDoNothing",
+  "ignoreDuplicates",
+]
+
+[transaction_locks]
+symbols = [
+  "SELECT FOR UPDATE",
+  "FOR UPDATE",
+  "with_for_update",
+  "select_for_update",
+  "SERIALIZABLE",
+  "REPEATABLE READ",
+  "BEGIN TRANSACTION",
+  "start_transaction",
+  "$transaction",
+  "db.transaction",
+  "conn.transaction",
+  "session.begin",
+  "atomic(",
+  "advisory_lock",
+  "pg_advisory",
+  "SETNX",
+  "WATCH",
+  "forge_hold",
+  "OpHold",
+]
+
+# ---- Critical Sinks ----
+
+[[sinks]]
+id = "SINK_STRIPE_PAYMENT"
+category = "payment"
+domain = "commerce"
+severity = "critical"
+description = "Stripe money-movement or billing mutation API"
+patterns = [
+  "stripe.charges.create",
+  "stripe.paymentIntents.create",
+  "stripe.paymentIntents.confirm",
+  "stripe.paymentIntents.capture",
+  "stripe.payment_intents.create",
+  "stripe.refunds.create",
+  "stripe.transfers.create",
+  "stripe.payouts.create",
+  "stripe.subscriptions.create",
+  "stripe.subscriptions.update",
+  "stripe.subscriptions.cancel",
+  "stripe.checkout.sessions.create",
+  "stripe.invoices.pay",
+  "stripe.Charge.create",
+  "stripe.PaymentIntent.create",
+  "stripe.Refund.create",
+  "stripe.Transfer.create",
+  "stripe.Payout.create",
+  "stripe.Subscription.create",
+  "stripe.checkout.Session.create",
+  "PaymentIntent::create",
+  "Charge::create",
+  "paymentintent.New",
+  "charge.New",
+  "refund.New",
+  "transfer.New",
+  "payout.New",
+]
+
+[[sinks]]
+id = "SINK_PAYPAL_PAYMENT"
+category = "payment"
+domain = "commerce"
+severity = "critical"
+description = "PayPal payment capture or payout API"
+patterns = [
+  "paypal.orders.create",
+  "paypal.payments.capture",
+  "paypal.payouts.create",
+  "OrdersCaptureRequest",
+  "OrdersCreateRequest",
+  "PayoutsPostRequest",
+]
+
+[[sinks]]
+id = "SINK_PLAID_BRAINTREE"
+category = "payment"
+domain = "commerce"
+severity = "critical"
+description = "Plaid transfer or Braintree transaction API"
+patterns = [
+  "transfer_create",
+  "transferCreate",
+  "payment_initiation_payment_create",
+  "paymentInitiationPaymentCreate",
+  "transaction.sale",
+  "Transaction.sale",
+  "transaction.refund",
+  "Transaction.refund",
+]
+
+[[sinks]]
+id = "SINK_DB_ORM_MUTATION"
+category = "db_mutation"
+domain = "web_auth"
+severity = "high"
+description = "Database or ORM state mutation (insert/update/delete/raw execute)"
+patterns = [
+  "prisma.",
+  "$executeRaw",
+  "$executeRawUnsafe",
+  "$queryRawUnsafe",
+  "supabaseAdmin.from",
+  "supabase.from",
+  "session.commit",
+  "session.delete",
+  "cursor.execute",
+  "cur.execute",
+  "objects.create",
+  "objects.update",
+  "objects.bulk_create",
+  "objects.bulk_update",
+  "diesel::insert_into",
+  "diesel::update",
+  "diesel::delete",
+  "sqlx::query",
+  "db.Exec",
+  "tx.Exec",
+  "pool.Exec",
+  "redis.set",
+  "redis.del",
+  "redis.hset",
+  "redis.incrby",
+  "redis.decrby",
+  "redis.flushdb",
+  "redis.flushall",
+]
+
+[[sinks]]
+id = "SINK_OUTBOUND_COMMS"
+category = "outbound_comms"
+domain = "commerce"
+severity = "high"
+description = "Outbound SMS, voice, or transactional email dispatch"
+patterns = [
+  "twilio.messages.create",
+  "twilio.calls.create",
+  "twilioClient.messages.create",
+  "sgMail.send",
+  "sendgrid.send",
+  "resend.emails.send",
+  "resend.Emails.send",
+  "resend.batch.send",
+  "transporter.sendMail",
+  "ses.send_email",
+  "ses.sendEmail",
+  "postmark.sendEmail",
+]
+
+[[sinks]]
+id = "SINK_HARDWARE_ACTUATOR"
+category = "hardware_actuator"
+domain = "cyber_physical"
+severity = "critical"
+description = "Physical actuator, MAVLink command, serial/CAN bus, or GPIO output"
+patterns = [
+  "command_long_send",
+  "command_int_send",
+  "set_position_target_local_ned_send",
+  "set_position_target_global_int_send",
+  "set_attitude_target_send",
+  "set_actuator_control_target_send",
+  "rc_channels_override_send",
+  "manual_control_send",
+  "mission_item_send",
+  "mission_item_int_send",
+  "action.arm",
+  "action.takeoff",
+  "action.land",
+  "action.kill",
+  "action.reboot",
+  "offboard.set_velocity_ned",
+  "offboard.set_actuator_control",
+  "serial.Serial",
+  "can.Bus",
+  "can.interface.Bus",
+  "GPIO.output",
+  "ChangeDutyCycle",
+  "write_byte_data",
+]
+
+[[sinks]]
+id = "SINK_PAID_LLM_API"
+category = "paid_llm_api"
+domain = "ai_agent"
+severity = "high"
+description = "Metered LLM / generative AI completion or embedding API"
+patterns = [
+  "chat.completions.create",
+  "responses.create",
+  "embeddings.create",
+  "images.generate",
+  "anthropic.messages.create",
+  "messages.create",
+  "generateText",
+  "streamText",
+  "generateObject",
+  "generate_content",
+  "acompletion",
+  "litellm.completion",
+]
+
+[[sinks]]
+id = "SINK_DYNAMIC_ESCAPE"
+category = "dynamic_escape"
+domain = "web_auth"
+severity = "critical"
+description = "Dynamic code execution, unsafe deserialization, or shell invocation"
+patterns = [
+  "eval",
+  "exec",
+  "Function",
+  "vm.runInNewContext",
+  "vm.runInThisContext",
+  "pickle.loads",
+  "pickle.load",
+  "subprocess.run",
+  "subprocess.Popen",
+  "subprocess.call",
+  "subprocess.check_output",
+  "os.system",
+  "os.popen",
+  "child_process.exec",
+  "execSync",
+]

@@ -1,0 +1,10 @@
+{
+  "name": "forge-scan",
+  "version": "0.1.0",
+  "description": "Zero-daemon offline polyglot sink-first codebase scanner, targeted boundary/race fuzzer, and PostToolUse diff gate for Forge",
+  "author": {
+    "name": "Forge"
+  },
+  "hooks": "./hooks/hooks.json",
+  "skills": "./skills/"
+}

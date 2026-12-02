@@ -1,0 +1,736 @@
+use crate::ast_extract::FileAnalysis;
+use crate::model::{
+    extract_snippet, AiToolBlast, CoverageMetrics, DomainPack, EntrypointKind, Finding, Severity,
+    SinkCategory, SinkRecord,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone)]
+struct FnNodeRef {
+    file_idx: usize,
+    fn_idx: usize,
+    file_path: String,
+    fn_name: String,
+    start_line: usize,
+}
+
+pub struct GraphOutput {
+    pub coverage: CoverageMetrics,
+    pub sinks: Vec<SinkRecord>,
+    pub ai_tools: Vec<AiToolBlast>,
+    pub graph_findings: Vec<Finding>,
+}
+
+pub fn build_and_analyze_graph(
+    analyses: &[FileAnalysis],
+    sources_by_path: &HashMap<String, String>,
+    extra_sinks: Vec<SinkRecord>,
+) -> GraphOutput {
+    let mut nodes: Vec<FnNodeRef> = Vec::new();
+    let mut by_file_and_name: HashMap<(usize, String), usize> = HashMap::new();
+    let mut by_short_name: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for (file_idx, fa) in analyses.iter().enumerate() {
+        for (fn_idx, f) in fa.functions.iter().enumerate() {
+            let id = nodes.len();
+            nodes.push(FnNodeRef {
+                file_idx,
+                fn_idx,
+                file_path: fa.rel_path.clone(),
+                fn_name: f.name.clone(),
+                start_line: f.start_line,
+            });
+            by_file_and_name.insert((file_idx, f.name.clone()), id);
+            if f.name != "<module>"
+                && !f.name.starts_with("<anon")
+                && !matches!(
+                    f.name.as_str(),
+                    "get" | "set" | "run" | "main" | "init" | "new" | "handler" | "GET" | "POST"
+                )
+            {
+                by_short_name.entry(f.name.clone()).or_default().push(id);
+            }
+        }
+    }
+
+    // Build forward and reverse edges
+    let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+
+    for (src_id, nref) in nodes.iter().enumerate() {
+        let f = &analyses[nref.file_idx].functions[nref.fn_idx];
+        let mut linked: HashSet<usize> = HashSet::new();
+        for call in &f.calls {
+            let is_method_on_other_receiver = call.callee.contains('.')
+                && !call.callee.starts_with("self.")
+                && !call.callee.starts_with("this.");
+            if is_method_on_other_receiver {
+                continue;
+            }
+            let tail = call
+                .callee
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&call.callee);
+
+            // Prefer same-file match first for high call-graph precision
+            if let Some(&dst_id) = by_file_and_name.get(&(nref.file_idx, tail.to_string())) {
+                if dst_id != src_id && linked.insert(dst_id) {
+                    fwd[src_id].push(dst_id);
+                    rev[dst_id].push(src_id);
+                }
+                continue;
+            }
+
+            // Cross-file resolution only if symbol name is reasonably specific (<= 3 definitions repo-wide),
+            // strictly within the same language family AND same monorepo package (`src/<pkg>/`, `packages/<pkg>/`, `apps/<pkg>/`).
+            if let Some(cands) = by_short_name.get(tail) {
+                if cands.len() <= 3 {
+                    let src_lang = lang_family(analyses[nref.file_idx].lang);
+                    let src_pkg = monorepo_package(&nref.file_path);
+                    for &dst_id in cands {
+                        let dst_lang = lang_family(analyses[nodes[dst_id].file_idx].lang);
+                        let dst_pkg = monorepo_package(&nodes[dst_id].file_path);
+                        let same_pkg = match (src_pkg, dst_pkg) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        if dst_id != src_id && src_lang == dst_lang && same_pkg && linked.insert(dst_id)
+                        {
+                            fwd[src_id].push(dst_id);
+                            rev[dst_id].push(src_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sinks: Vec<SinkRecord> = extra_sinks;
+    let mut graph_findings: Vec<Finding> = Vec::new();
+    let mut seen_rule_keys: HashSet<(String, String, usize)> = HashSet::new();
+
+    // 1. Sink-First Reverse Trace from every critical sink
+    for (node_id, nref) in nodes.iter().enumerate() {
+        let fa = &analyses[nref.file_idx];
+        let f = &fa.functions[nref.fn_idx];
+        let source = sources_by_path
+            .get(&fa.rel_path)
+            .map(String::as_str)
+            .unwrap_or("");
+
+        for call in &f.calls {
+            let Some(ref sm) = call.sink_match else {
+                continue;
+            };
+
+            let (rev_eps, any_path_forge) = trace_back_to_entrypoints(node_id, &rev, &nodes, analyses);
+            let verified = f.has_forge_wrapper || fa.is_isolated_relay || any_path_forge;
+            let (matched_code, snippet) = extract_snippet(source, call.line);
+
+            let ep_labels: Vec<String> = rev_eps
+                .iter()
+                .map(|(ep_id, _chain)| {
+                    let ep_ref = &nodes[*ep_id];
+                    let ep_fn = &analyses[ep_ref.file_idx].functions[ep_ref.fn_idx];
+                    format!(
+                        "{} ({}:{})",
+                        if ep_fn.entrypoint_label.is_empty() {
+                            &ep_fn.name
+                        } else {
+                            &ep_fn.entrypoint_label
+                        },
+                        ep_ref.file_path,
+                        ep_ref.start_line
+                    )
+                })
+                .collect();
+
+            sinks.push(SinkRecord {
+                rule_id: sm.rule_id.clone(),
+                category: sm.category,
+                domain: sm.domain,
+                file: fa.rel_path.clone(),
+                line: call.line,
+                function_name: f.name.clone(),
+                callee: call.callee.clone(),
+                verified_by_forge: verified,
+                matched_code: matched_code.clone(),
+                snippet: snippet.clone(),
+                reachable_entrypoints: ep_labels,
+            });
+
+            // Flag unverified Payment or Hardware Actuator bypasses (highest-value Forge airlock targets!)
+            if !verified
+                && matches!(
+                    sm.category,
+                    SinkCategory::Payment | SinkCategory::HardwareActuator
+                )
+            {
+                let key = (
+                    format!("SINK_BYPASS_{:?}", sm.category),
+                    fa.rel_path.clone(),
+                    call.line,
+                );
+                if seen_rule_keys.insert(key) {
+                    let mut chain = rev_eps
+                        .first()
+                        .map(|(_, c)| format_chain(c, &nodes))
+                        .unwrap_or_else(|| {
+                            vec![format!("{} ({}:{})", f.name, fa.rel_path, f.start_line)]
+                        });
+                    chain.push(format!("{} ({}:{})", call.callee, fa.rel_path, call.line));
+
+                    let (rule_id, title, attack) = match sm.category {
+                        SinkCategory::Payment => (
+                            "SINK_BYPASS_PAYMENT",
+                            format!(
+                                "Unverified direct payment sink `{}` bypasses Forge airlock",
+                                call.callee
+                            ),
+                            "Application code invokes a real money-movement API directly without a formally verified conservation/idempotency kernel or signed Forge baton; logic bugs or retries can double-charge or drain funds.",
+                        ),
+                        _ => (
+                            "SINK_BYPASS_ACTUATOR",
+                            format!(
+                                "Direct physical actuator sink `{}` without verified safety envelope",
+                                call.callee
+                            ),
+                            "Application/agent code sends raw physical actuator or flight-control commands directly without a formally verified bounds-clamping kernel.",
+                        ),
+                    };
+
+                    graph_findings.push(Finding {
+                        rule_id: rule_id.to_string(),
+                        title,
+                        severity: if !rev_eps.is_empty() {
+                            Severity::Critical
+                        } else {
+                            Severity::High
+                        },
+                        domain: sm.domain,
+                        file: fa.rel_path.clone(),
+                        line: call.line,
+                        matched_code,
+                        snippet,
+                        attack_vector: attack.to_string(),
+                        rationale: if rev_eps.is_empty() {
+                            format!(
+                                "Critical {} sink `{}` has no Forge airlock/relay mediation on its call path.",
+                                sm.category.label(),
+                                call.callee
+                            )
+                        } else {
+                            format!(
+                                "Critical {} sink `{}` is reachable from {} entrypoint(s) with zero Forge airlock mediation.",
+                                sm.category.label(),
+                                call.callee,
+                                rev_eps.len()
+                            )
+                        },
+                        remediation: "Route this sink through an isolated `forge-relay` sidecar gated by a verified Forge kernel (`forge-scan init` generates the starter `forge.yaml`).".to_string(),
+                        call_chain: chain,
+                        sink_category: Some(sm.category),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Entrypoint-Driven Forward Checks: Auth/IDOR, Webhook Idempotency, Paid-API Drain, AI Tool Blast Radius
+    let mut ai_tools: Vec<AiToolBlast> = Vec::new();
+
+    for (ep_id, ep_ref) in nodes.iter().enumerate() {
+        let fa = &analyses[ep_ref.file_idx];
+        let f = &fa.functions[ep_ref.fn_idx];
+        if f.entrypoints.is_empty() {
+            continue;
+        }
+        let source = sources_by_path
+            .get(&fa.rel_path)
+            .map(String::as_str)
+            .unwrap_or("");
+
+        let reachable = trace_forward_sinks(ep_id, &fwd, &nodes, analyses);
+
+        // 2a. Auth / IDOR Waypoint on mutating HTTP routes
+        if f.entrypoints.contains(&EntrypointKind::HttpRoute)
+            && !f.entrypoints.contains(&EntrypointKind::Webhook)
+            && !f.is_read_only_http_get
+            && !f.is_auth_or_health_route
+        {
+            if let Some(hit) = reachable.iter().find(|r| {
+                matches!(
+                    r.category,
+                    SinkCategory::Payment
+                        | SinkCategory::DbMutation
+                        | SinkCategory::OutboundComms
+                        | SinkCategory::HardwareActuator
+                ) && !r.any_auth_on_path
+                    && !fa.has_file_auth_guard
+                    && !r.any_forge_on_path
+            }) {
+                let key = (
+                    "AUTH_IDOR_WAYPOINT".to_string(),
+                    fa.rel_path.clone(),
+                    f.start_line,
+                );
+                if seen_rule_keys.insert(key) {
+                    let (matched_code, snippet) = extract_snippet(source, f.start_line);
+                    let mut chain = format_chain(&hit.chain, &nodes);
+                    chain.push(format!("{} ({}:{})", hit.callee, hit.sink_file, hit.sink_line));
+                    graph_findings.push(Finding {
+                        rule_id: "AUTH_IDOR_WAYPOINT".to_string(),
+                        title: format!(
+                            "Mutating route `{}` reaches `{}` with no auth/tenant guard",
+                            if f.entrypoint_label.is_empty() {
+                                &f.name
+                            } else {
+                                &f.entrypoint_label
+                            },
+                            hit.callee
+                        ),
+                        severity: Severity::Critical,
+                        domain: hit.domain,
+                        file: fa.rel_path.clone(),
+                        line: f.start_line,
+                        matched_code,
+                        snippet,
+                        attack_vector: format!(
+                            "An unauthenticated or cross-tenant caller can hit this mutating endpoint and directly trigger `{}` (IDOR / unauthorized state mutation).",
+                            hit.callee
+                        ),
+                        rationale: format!(
+                            "Route handler `{}` reaches {} sink `{}` without any detected session/JWT/auth dependency or tenant ownership check.",
+                            f.name,
+                            hit.category.label(),
+                            hit.callee
+                        ),
+                        remediation: "Enforce authentication (`getUser`/`getSession`/`Depends(get_current_user)`) and explicit tenant ownership verification before reaching state-mutating sinks.".to_string(),
+                        call_chain: chain,
+                        sink_category: Some(hit.category),
+                    });
+                }
+            }
+        }
+
+        // 2b. Webhook / Queue Idempotency check
+        if f.entrypoints.contains(&EntrypointKind::Webhook)
+            || f.entrypoints.contains(&EntrypointKind::CronWorker)
+        {
+            if let Some(hit) = reachable.iter().find(|r| {
+                matches!(
+                    r.category,
+                    SinkCategory::Payment | SinkCategory::DbMutation | SinkCategory::OutboundComms
+                ) && !r.is_upsert_only
+                    && !r.any_idempotency_on_path
+                    && !r.any_forge_on_path
+            }) {
+                let key = (
+                    "WEBHOOK_MISSING_IDEMPOTENCY".to_string(),
+                    fa.rel_path.clone(),
+                    f.start_line,
+                );
+                if seen_rule_keys.insert(key) {
+                    let (matched_code, snippet) = extract_snippet(source, f.start_line);
+                    let mut chain = format_chain(&hit.chain, &nodes);
+                    chain.push(format!("{} ({}:{})", hit.callee, hit.sink_file, hit.sink_line));
+                    graph_findings.push(Finding {
+                        rule_id: "WEBHOOK_MISSING_IDEMPOTENCY".to_string(),
+                        title: format!(
+                            "Webhook/worker `{}` mutates state via `{}` without event_id dedup",
+                            f.name, hit.callee
+                        ),
+                        severity: Severity::High,
+                        domain: DomainPack::CommerceLedger,
+                        file: fa.rel_path.clone(),
+                        line: f.start_line,
+                        matched_code,
+                        snippet,
+                        attack_vector: "Stripe, Twilio, SQS, and Kafka guarantee at-least-once delivery; duplicate webhook retries will re-execute this mutation (double credit, duplicate refund, or spam messages).".to_string(),
+                        rationale: format!(
+                            "Handler `{}` triggers non-upsert sink `{}` with no `event_id`/`tx_id`/`idempotency_key` deduplication guard on the call path.",
+                            f.name, hit.callee
+                        ),
+                        remediation: "Persist and atomically check `event.id` / `tx_id` (`INSERT ... ON CONFLICT DO NOTHING`) or route through a Forge idempotent finality cell (`TxFresh`).".to_string(),
+                        call_chain: chain,
+                        sink_category: Some(hit.category),
+                    });
+                }
+            }
+        }
+
+        // 2c. Paid-API / LLM Drain check
+        if f.entrypoints.contains(&EntrypointKind::HttpRoute) {
+            if let Some(hit) = reachable.iter().find(|r| {
+                matches!(
+                    r.category,
+                    SinkCategory::PaidLlmApi | SinkCategory::OutboundComms
+                ) && !r.any_rate_limit_on_path
+                    && !fa.has_file_rate_limit
+                    && !r.any_forge_on_path
+            }) {
+                let key = (
+                    "PAID_API_UNBOUNDED_DRAIN".to_string(),
+                    fa.rel_path.clone(),
+                    f.start_line,
+                );
+                if seen_rule_keys.insert(key) {
+                    let (matched_code, snippet) = extract_snippet(source, f.start_line);
+                    let mut chain = format_chain(&hit.chain, &nodes);
+                    chain.push(format!("{} ({}:{})", hit.callee, hit.sink_file, hit.sink_line));
+                    graph_findings.push(Finding {
+                        rule_id: "PAID_API_UNBOUNDED_DRAIN".to_string(),
+                        title: format!(
+                            "Route `{}` reaches metered API `{}` with no rate limit or token cap",
+                            f.name, hit.callee
+                        ),
+                        severity: Severity::High,
+                        domain: DomainPack::AiMcpAgent,
+                        file: fa.rel_path.clone(),
+                        line: f.start_line,
+                        matched_code,
+                        snippet,
+                        attack_vector: format!(
+                            "Automated callers can repeatedly hit `{}` to trigger unbounded `{}` billing (denial-of-wallet / SMS pumping / LLM token exhaustion).",
+                            f.name, hit.callee
+                        ),
+                        rationale: format!(
+                            "Endpoint `{}` invokes metered sink `{}` without any detected rate limiter, quota check, or `max_tokens` ceiling.",
+                            f.name, hit.callee
+                        ),
+                        remediation: "Attach per-user/IP rate limiting, explicit `max_tokens` ceilings, or a Forge quota guardrail cell.".to_string(),
+                        call_chain: chain,
+                        sink_category: Some(hit.category),
+                    });
+                }
+            }
+        }
+
+        // 2d. AI / MCP Tool Blast Radius + Unclamped Parameters
+        if f.entrypoints.contains(&EntrypointKind::AiTool) {
+            let callee_clamped = fwd[ep_id]
+                .iter()
+                .any(|&cid| analyses[nodes[cid].file_idx].functions[nodes[cid].fn_idx].has_numeric_clamp);
+            let unclamped_params = if callee_clamped {
+                Vec::new()
+            } else {
+                find_unclamped_sensitive_params(f)
+            };
+            let sink_labels: Vec<String> = reachable
+                .iter()
+                .map(|r| format!("{} [{}] ({}:{})", r.callee, r.category.label(), r.sink_file, r.sink_line))
+                .collect();
+
+            ai_tools.push(AiToolBlast {
+                name: f.name.clone(),
+                file: fa.rel_path.clone(),
+                line: f.start_line,
+                framework: f
+                    .ai_tool_framework
+                    .clone()
+                    .unwrap_or_else(|| "AI/MCP Tool".to_string()),
+                unclamped_params: unclamped_params.clone(),
+                reachable_sinks: sink_labels.clone(),
+                prompt_taint_risk: f.has_llm_tool_binding && f.has_external_untrusted_input,
+            });
+
+            if let Some(worst) = reachable.iter().find(|r| !r.any_forge_on_path) {
+                let key = (
+                    "AI_TOOL_BLAST_RADIUS".to_string(),
+                    fa.rel_path.clone(),
+                    f.start_line,
+                );
+                if seen_rule_keys.insert(key) {
+                    let (matched_code, snippet) = extract_snippet(source, f.start_line);
+                    let mut chain = format_chain(&worst.chain, &nodes);
+                    chain.push(format!(
+                        "{} ({}:{})",
+                        worst.callee, worst.sink_file, worst.sink_line
+                    ));
+                    let sev = if matches!(
+                        worst.category,
+                        SinkCategory::Payment
+                            | SinkCategory::HardwareActuator
+                            | SinkCategory::DynamicEscape
+                    ) {
+                        Severity::Critical
+                    } else {
+                        Severity::High
+                    };
+                    graph_findings.push(Finding {
+                        rule_id: "AI_TOOL_BLAST_RADIUS".to_string(),
+                        title: format!(
+                            "AI/MCP tool `{}` reaches unguarded {} sink `{}`",
+                            f.name,
+                            worst.category.label(),
+                            worst.callee
+                        ),
+                        severity: sev,
+                        domain: DomainPack::AiMcpAgent,
+                        file: fa.rel_path.clone(),
+                        line: f.start_line,
+                        matched_code,
+                        snippet,
+                        attack_vector: format!(
+                            "A prompt-injected or hallucinating agent can invoke tool `{}` to directly execute `{}` with attacker-steered parameters.",
+                            f.name, worst.callee
+                        ),
+                        rationale: format!(
+                            "Tool `{}` has an unmediated call path to `{}` (total reachable sinks: {}).",
+                            f.name,
+                            worst.callee,
+                            reachable.len()
+                        ),
+                        remediation: "Gate tool execution behind a deterministic Forge airlock kernel enforcing hard caps, allowlists, and human/policy approval.".to_string(),
+                        call_chain: chain,
+                        sink_category: Some(worst.category),
+                    });
+                }
+            }
+
+            if !unclamped_params.is_empty() && !f.has_forge_wrapper {
+                let key = (
+                    "AI_TOOL_UNCLAMPED_ARG".to_string(),
+                    fa.rel_path.clone(),
+                    f.start_line,
+                );
+                if seen_rule_keys.insert(key) {
+                    let (matched_code, snippet) = extract_snippet(source, f.start_line);
+                    graph_findings.push(Finding {
+                        rule_id: "AI_TOOL_UNCLAMPED_ARG".to_string(),
+                        title: format!(
+                            "AI/MCP tool `{}` accepts unclamped parameter(s): {}",
+                            f.name,
+                            unclamped_params.join(", ")
+                        ),
+                        severity: Severity::High,
+                        domain: DomainPack::AiMcpAgent,
+                        file: fa.rel_path.clone(),
+                        line: f.start_line,
+                        matched_code,
+                        snippet,
+                        attack_vector: format!(
+                            "An LLM can supply extreme, negative, path-traversal, or resource-exhausting values for `{}` because the tool enforces no numeric range or resource clamp.",
+                            unclamped_params.join(", ")
+                        ),
+                        rationale: format!(
+                            "Sensitive parameter(s) [{}] in AI tool `{}` have no bounds comparison, `min`/`max`, `Field(ge/le)`, or Forge kernel validation.",
+                            unclamped_params.join(", "),
+                            f.name
+                        ),
+                        remediation: "Validate and clamp all numeric/resource tool inputs explicitly (e.g., `0 < amount <= MAX_LIMIT`, path allowlist) or verify them inside a Forge guardrail kernel.".to_string(),
+                        call_chain: vec![format!("{} ({}:{})", f.name, fa.rel_path, f.start_line)],
+                        sink_category: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Compute exact Verified Sink Coverage %
+    let total_critical_sinks = sinks.len();
+    let verified_sinks = sinks.iter().filter(|s| s.verified_by_forge).count();
+    let unverified_sinks = total_critical_sinks.saturating_sub(verified_sinks);
+    let verified_sink_coverage_pct = if total_critical_sinks == 0 {
+        100.0
+    } else {
+        (verified_sinks as f64 / total_critical_sinks as f64) * 100.0
+    };
+    let sinks_reachable_from_entrypoints = sinks
+        .iter()
+        .filter(|s| !s.reachable_entrypoints.is_empty())
+        .count();
+    let ai_tools_discovered = ai_tools.len();
+    let ai_tools_reaching_sinks = ai_tools
+        .iter()
+        .filter(|t| !t.reachable_sinks.is_empty())
+        .count();
+
+    GraphOutput {
+        coverage: CoverageMetrics {
+            total_critical_sinks,
+            verified_sinks,
+            unverified_sinks,
+            verified_sink_coverage_pct,
+            sinks_reachable_from_entrypoints,
+            ai_tools_discovered,
+            ai_tools_reaching_sinks,
+        },
+        sinks,
+        ai_tools,
+        graph_findings,
+    }
+}
+
+fn find_unclamped_sensitive_params(f: &crate::ast_extract::FunctionInfo) -> Vec<String> {
+    if f.has_numeric_clamp {
+        return Vec::new();
+    }
+    let sensitive = [
+        "amount", "price", "quantity", "qty", "count", "limit", "max_results", "budget", "refund",
+        "dose", "dosage", "altitude", "speed", "throttle", "velocity", "path", "file_path",
+        "filepath", "filename", "directory", "dir", "url", "command", "cmd", "sql", "query",
+    ];
+    let mut out = Vec::new();
+    for p in &f.params {
+        let pn = p.name.to_ascii_lowercase();
+        if sensitive.iter().any(|s| pn == *s || pn.ends_with(&format!("_{s}"))) {
+            if p.type_hint.is_empty() {
+                out.push(p.name.clone());
+            } else {
+                out.push(format!("{}: {}", p.name, p.type_hint));
+            }
+        }
+    }
+    out
+}
+
+fn trace_back_to_entrypoints(
+    sink_node: usize,
+    rev: &[Vec<usize>],
+    nodes: &[FnNodeRef],
+    analyses: &[FileAnalysis],
+) -> (Vec<(usize, Vec<usize>)>, bool) {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut queue: VecDeque<(usize, Vec<usize>, bool)> = VecDeque::new();
+    let init_forge = analyses[nodes[sink_node].file_idx].functions[nodes[sink_node].fn_idx]
+        .has_forge_wrapper;
+    queue.push_back((sink_node, vec![sink_node], init_forge));
+    visited.insert(sink_node);
+
+    let mut found = Vec::new();
+    let mut any_forge = init_forge;
+
+    while let Some((curr, path, seen_forge)) = queue.pop_front() {
+        let nref = &nodes[curr];
+        let f = &analyses[nref.file_idx].functions[nref.fn_idx];
+        let cur_forge = seen_forge || f.has_forge_wrapper;
+        if cur_forge {
+            any_forge = true;
+        }
+        if !f.entrypoints.is_empty() {
+            let mut forward_path = path.clone();
+            forward_path.reverse();
+            found.push((curr, forward_path));
+        }
+        if path.len() >= 6 {
+            continue;
+        }
+        for &caller in &rev[curr] {
+            if visited.insert(caller) {
+                let mut next_path = path.clone();
+                next_path.push(caller);
+                queue.push_back((caller, next_path, cur_forge));
+            }
+        }
+    }
+    (found, any_forge)
+}
+
+struct ReachableSinkHit {
+    category: SinkCategory,
+    domain: DomainPack,
+    callee: String,
+    sink_file: String,
+    sink_line: usize,
+    is_upsert_only: bool,
+    chain: Vec<usize>,
+    any_auth_on_path: bool,
+    any_idempotency_on_path: bool,
+    any_rate_limit_on_path: bool,
+    any_forge_on_path: bool,
+}
+
+fn trace_forward_sinks(
+    ep_node: usize,
+    fwd: &[Vec<usize>],
+    nodes: &[FnNodeRef],
+    analyses: &[FileAnalysis],
+) -> Vec<ReachableSinkHit> {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let ep_fn = &analyses[nodes[ep_node].file_idx].functions[nodes[ep_node].fn_idx];
+    let mut queue: VecDeque<(usize, Vec<usize>, bool, bool, bool, bool)> = VecDeque::new();
+    queue.push_back((
+        ep_node,
+        vec![ep_node],
+        ep_fn.has_auth_guard,
+        ep_fn.has_idempotency_guard,
+        ep_fn.has_rate_limit_guard,
+        ep_fn.has_forge_wrapper,
+    ));
+    visited.insert(ep_node);
+
+    let mut hits = Vec::new();
+    while let Some((curr, path, auth, idem, rl, forge)) = queue.pop_front() {
+        let nref = &nodes[curr];
+        let fa = &analyses[nref.file_idx];
+        let f = &fa.functions[nref.fn_idx];
+        let c_auth = auth || f.has_auth_guard || fa.has_file_auth_guard;
+        let c_idem = idem || f.has_idempotency_guard;
+        let c_rl = rl || f.has_rate_limit_guard || fa.has_file_rate_limit;
+        let c_forge = forge || f.has_forge_wrapper || fa.is_isolated_relay;
+
+        for call in &f.calls {
+            if let Some(ref sm) = call.sink_match {
+                hits.push(ReachableSinkHit {
+                    category: sm.category,
+                    domain: sm.domain,
+                    callee: call.callee.clone(),
+                    sink_file: fa.rel_path.clone(),
+                    sink_line: call.line,
+                    is_upsert_only: sm.is_upsert_only,
+                    chain: path.clone(),
+                    any_auth_on_path: c_auth,
+                    any_idempotency_on_path: c_idem,
+                    any_rate_limit_on_path: c_rl,
+                    any_forge_on_path: c_forge,
+                });
+            }
+        }
+
+        if path.len() >= 6 {
+            continue;
+        }
+        for &callee in &fwd[curr] {
+            if visited.insert(callee) {
+                let mut next_path = path.clone();
+                next_path.push(callee);
+                queue.push_back((callee, next_path, c_auth, c_idem, c_rl, c_forge));
+            }
+        }
+    }
+    hits
+}
+
+fn monorepo_package(rel_path: &str) -> Option<&str> {
+    let mut parts = rel_path.split('/');
+    let first = parts.next()?;
+    if matches!(first, "packages" | "apps" | "services" | "crates" | "tools" | "src") {
+        let second = parts.next()?;
+        if parts.next().is_some() {
+            return Some(second);
+        }
+    }
+    None
+}
+
+fn lang_family(lang: crate::model::Language) -> u8 {
+    use crate::model::Language;
+    match lang {
+        Language::Python => 1,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => 2,
+        Language::Rust => 3,
+        Language::Go => 4,
+        _ => 5,
+    }
+}
+
+fn format_chain(ids: &[usize], nodes: &[FnNodeRef]) -> Vec<String> {
+    ids.iter()
+        .map(|&id| {
+            let n = &nodes[id];
+            format!("{} ({}:{})", n.fn_name, n.file_path, n.start_line)
+        })
+        .collect()
+}

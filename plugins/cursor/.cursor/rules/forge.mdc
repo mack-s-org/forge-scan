@@ -1,0 +1,13 @@
+---
+description: Enforce Forge zero-overhead CLI sink-first scanning and targeted boundary/race fuzzing on code edits
+globs: ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/*.rs", "**/*.go", "**/*.sql"]
+alwaysApply: true
+---
+
+# Forge-Scan Native CLI Guardrails (Zero-Daemon)
+
+- After modifying routes, webhooks, DB queries, payment handlers, AI/MCP tools, or actuator code, run `forge-scan scan . --diff --strict` in the terminal (`<50 ms`, 100% offline).
+- Before merging changes touching balance/stock/webhook/payment/AI-tool handlers, run `forge-scan fuzz . --strict` to test boundary values (`-1`, `0`, `NaN`, `2^64`, inverted bounds) and barrier-synchronized parallel races locally.
+- Never read `STRIPE_SECRET_KEY`, `TWILIO_AUTH_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, or `/dev/tty*` directly inside untrusted web routes or AI agent handlers; isolate them in `forge-relay`.
+- Enforce auth/tenant guards before DB/payment mutations, `ENABLE ROW LEVEL SECURITY` on all `public.*` Supabase tables, `event_id` deduplication in webhooks, bounded HTTP timeouts, and fixed-point integer math on money and dosages.
+- Clamp all numeric and resource arguments in `@tool` / `@mcp.tool` / `server.tool` handlers outside the LLM.

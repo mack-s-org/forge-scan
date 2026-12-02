@@ -1,0 +1,2647 @@
+use crate::model::{
+    extract_snippet, DomainPack, EntrypointKind, Finding, Language, Severity, SinkCatalog,
+    SinkCategory,
+};
+use std::collections::HashSet;
+use tree_sitter::{Node, Parser};
+
+#[derive(Debug, Clone)]
+pub struct ParamInfo {
+    pub name: String,
+    pub type_hint: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    pub callee: String,
+    pub line: usize,
+    pub args_text: String,
+    pub has_dynamic_arg: bool,
+    pub is_first_arg_literal: bool,
+    pub sink_match: Option<MatchedSink>,
+    pub inside_silent_catch: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchedSink {
+    pub rule_id: String,
+    pub category: SinkCategory,
+    pub domain: DomainPack,
+    pub severity: Severity,
+    pub is_upsert_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnvAccess {
+    pub var_name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FunctionInfo {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub params: Vec<ParamInfo>,
+    pub entrypoints: Vec<EntrypointKind>,
+    pub entrypoint_label: String,
+    pub ai_tool_framework: Option<String>,
+    pub calls: Vec<CallSite>,
+    pub env_accesses: Vec<EnvAccess>,
+    pub has_auth_guard: bool,
+    pub has_tx_lock: bool,
+    pub has_idempotency_guard: bool,
+    pub has_rate_limit_guard: bool,
+    pub has_forge_wrapper: bool,
+    pub has_numeric_clamp: bool,
+    pub has_llm_tool_binding: bool,
+    pub has_external_untrusted_input: bool,
+    pub is_read_only_http_get: bool,
+    pub is_auth_or_health_route: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileAnalysis {
+    pub rel_path: String,
+    pub lang: Language,
+    pub line_count: usize,
+    pub imports: Vec<String>,
+    pub is_client_component: bool,
+    pub is_isolated_relay: bool,
+    pub has_file_auth_guard: bool,
+    pub has_file_rate_limit: bool,
+    pub has_file_forge_wrapper: bool,
+    pub functions: Vec<FunctionInfo>,
+    pub local_findings: Vec<Finding>,
+}
+
+fn new_parser(lang: Language) -> Option<Parser> {
+    let mut parser = Parser::new();
+    let ts_lang: tree_sitter::Language = match lang {
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Language::JavaScript | Language::Jsx => tree_sitter_javascript::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Language::Go => tree_sitter_go::LANGUAGE.into(),
+        _ => return None,
+    };
+    parser.set_language(&ts_lang).ok()?;
+    Some(parser)
+}
+
+pub fn analyze_code_file(
+    rel_path: &str,
+    lang: Language,
+    source: &str,
+    catalog: &SinkCatalog,
+) -> Option<FileAnalysis> {
+    let mut parser = new_parser(lang)?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    let bytes = source.as_bytes();
+    let line_count = source.lines().count();
+
+    let lower_path = rel_path.to_ascii_lowercase();
+    let is_isolated_relay = lower_path.contains("forge-relay")
+        || lower_path.contains("forge_relay")
+        || lower_path.contains("airlock")
+        || lower_path.contains("sidecar")
+        || lower_path.starts_with("kernels/")
+        || lower_path.starts_with("runtime/");
+
+    let first_300: String = source.chars().take(300).collect();
+    let is_client_component = first_300.contains("\"use client\"")
+        || first_300.contains("'use client'")
+        || ((lang == Language::Tsx || lang == Language::Jsx)
+            && !lower_path.contains("/api/")
+            && !lower_path.contains("route."));
+
+    let is_server_action =
+        first_300.contains("\"use server\"") || first_300.contains("'use server'");
+
+    // Collect imports from AST
+    let mut imports = Vec::new();
+    collect_imports(root, bytes, lang, &mut imports);
+    let imports_joined = imports.join("\n").to_ascii_lowercase();
+
+    let has_file_auth_guard = contains_any_symbol(source, &catalog.auth_guards.symbols);
+    let has_file_rate_limit = contains_any_symbol(source, &catalog.rate_limit_guards.symbols);
+    let has_file_forge_wrapper = contains_any_symbol(source, &catalog.verified_wrappers.symbols);
+
+    // Extract functions + module-level scope
+    let mut functions = Vec::new();
+    let mut local_findings = Vec::new();
+    let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
+
+    extract_functions_recursive(
+        root,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        &imports_joined,
+        is_client_component,
+        is_server_action,
+        is_isolated_relay,
+        has_file_forge_wrapper,
+        catalog,
+        &mut functions,
+        &mut local_findings,
+        &mut covered_ranges,
+    );
+
+    // Module-level calls/env/findings not inside any named function
+    let module_fn = extract_module_scope(
+        root,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        &imports_joined,
+        is_client_component,
+        is_isolated_relay,
+        has_file_forge_wrapper,
+        catalog,
+        &covered_ranges,
+        &mut local_findings,
+    );
+    if !module_fn.calls.is_empty()
+        || !module_fn.env_accesses.is_empty()
+        || !module_fn.entrypoints.is_empty()
+    {
+        functions.push(module_fn);
+    }
+
+    // File-level CORS wildcard + credentials check
+    check_cors_wildcard_credentials(root, bytes, source, rel_path, &mut local_findings);
+
+    Some(FileAnalysis {
+        rel_path: rel_path.to_string(),
+        lang,
+        line_count,
+        imports,
+        is_client_component,
+        is_isolated_relay,
+        has_file_auth_guard,
+        has_file_rate_limit,
+        has_file_forge_wrapper,
+        functions,
+        local_findings,
+    })
+}
+
+fn node_text<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
+    node.utf8_text(bytes).unwrap_or("")
+}
+
+fn collect_imports(node: Node<'_>, bytes: &[u8], lang: Language, out: &mut Vec<String>) {
+    let kind = node.kind();
+    let is_import = match lang {
+        Language::Python => kind == "import_statement" || kind == "import_from_statement",
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            kind == "import_statement"
+        }
+        Language::Rust => kind == "use_declaration",
+        Language::Go => kind == "import_declaration",
+        _ => false,
+    };
+    if is_import {
+        out.push(node_text(node, bytes).to_string());
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_imports(child, bytes, lang, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_functions_recursive(
+    node: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    imports_joined: &str,
+    is_client_component: bool,
+    is_server_action: bool,
+    is_isolated_relay: bool,
+    has_file_forge_wrapper: bool,
+    catalog: &SinkCatalog,
+    functions: &mut Vec<FunctionInfo>,
+    local_findings: &mut Vec<Finding>,
+    covered_ranges: &mut Vec<(usize, usize)>,
+) {
+    let kind = node.kind();
+
+    // Handle Python decorated_definition as a unit so decorators stay attached to the function
+    if lang == Language::Python && kind == "decorated_definition" {
+        let mut decorators = Vec::new();
+        let mut inner_fn: Option<Node<'_>> = None;
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "decorator" {
+                decorators.push(node_text(child, bytes).to_string());
+            } else if child.kind() == "function_definition" {
+                inner_fn = Some(child);
+            }
+        }
+        if let Some(fn_node) = inner_fn {
+            let start_byte = node.start_byte();
+            let end_byte = node.end_byte();
+            covered_ranges.push((start_byte, end_byte));
+            let finfo = analyze_function_node(
+                fn_node,
+                &decorators,
+                None,
+                bytes,
+                source,
+                rel_path,
+                lang,
+                imports_joined,
+                is_client_component,
+                is_server_action,
+                is_isolated_relay,
+                has_file_forge_wrapper,
+                catalog,
+                local_findings,
+            );
+            functions.push(finfo);
+            let mut c2 = fn_node.walk();
+            for child in fn_node.children(&mut c2) {
+                extract_functions_recursive(
+                    child,
+                    bytes,
+                    source,
+                    rel_path,
+                    lang,
+                    imports_joined,
+                    is_client_component,
+                    is_server_action,
+                    is_isolated_relay,
+                    has_file_forge_wrapper,
+                    catalog,
+                    functions,
+                    local_findings,
+                    covered_ranges,
+                );
+            }
+            return;
+        }
+    }
+
+    // Handle JS/TS `server.tool("name", ..., async (...) => { ... })` and `app.post("/...", async (...) => { ... })`
+    if matches!(
+        lang,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) && kind == "call_expression"
+    {
+        if let Some(callee_node) = node.child_by_field_name("function") {
+            let callee = normalize_callee(node_text(callee_node, bytes));
+            if let Some(reg_kind) = classify_js_registration_call(&callee) {
+                if let Some(args_node) = node.child_by_field_name("arguments") {
+                    let mut label = callee.clone();
+                    let mut handler_fn: Option<Node<'_>> = None;
+                    let mut cursor = args_node.walk();
+                    for child in args_node.children(&mut cursor) {
+                        if child.kind() == "string" && label == callee {
+                            label = node_text(child, bytes)
+                                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                                .to_string();
+                        } else if matches!(
+                            child.kind(),
+                            "arrow_function" | "function_expression" | "function"
+                        ) {
+                            handler_fn = Some(child);
+                        }
+                    }
+                    if let Some(fn_node) = handler_fn {
+                        if label == callee {
+                            if let Some(stem) = std::path::Path::new(rel_path)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                            {
+                                label = stem.to_string();
+                            }
+                        }
+                        covered_ranges.push((fn_node.start_byte(), fn_node.end_byte()));
+                        let dec = vec![format!("{callee}({label})")];
+                        let override_name = Some(format!("{callee}:{label}"));
+                        let mut finfo = analyze_function_node(
+                            fn_node,
+                            &dec,
+                            override_name,
+                            bytes,
+                            source,
+                            rel_path,
+                            lang,
+                            imports_joined,
+                            is_client_component,
+                            is_server_action,
+                            is_isolated_relay,
+                            has_file_forge_wrapper,
+                            catalog,
+                            local_findings,
+                        );
+                        if !finfo.entrypoints.contains(&reg_kind) {
+                            finfo.entrypoints.push(reg_kind);
+                        }
+                        if reg_kind == EntrypointKind::AiTool && finfo.ai_tool_framework.is_none() {
+                            finfo.ai_tool_framework = Some("MCP/TS Tool".to_string());
+                        }
+                        if reg_kind == EntrypointKind::HttpRoute
+                            && (callee.ends_with(".get") || callee.ends_with(".head"))
+                        {
+                            finfo.is_read_only_http_get = true;
+                        }
+                        finfo.entrypoint_label = format!("{callee} {label}");
+                        functions.push(finfo);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Named arrow/function expressions in JS/TS (`const handler = async (...) => {}`)
+    if matches!(
+        lang,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) && kind == "variable_declarator"
+    {
+        if let (Some(name_node), Some(val_node)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("value"),
+        ) {
+            if matches!(
+                val_node.kind(),
+                "arrow_function" | "function_expression" | "function"
+            ) {
+                let name = node_text(name_node, bytes).to_string();
+                covered_ranges.push((val_node.start_byte(), val_node.end_byte()));
+                let finfo = analyze_function_node(
+                    val_node,
+                    &[],
+                    Some(name),
+                    bytes,
+                    source,
+                    rel_path,
+                    lang,
+                    imports_joined,
+                    is_client_component,
+                    is_server_action,
+                    is_isolated_relay,
+                    has_file_forge_wrapper,
+                    catalog,
+                    local_findings,
+                );
+                functions.push(finfo);
+                let mut c2 = val_node.walk();
+                for child in val_node.children(&mut c2) {
+                    extract_functions_recursive(
+                        child,
+                        bytes,
+                        source,
+                        rel_path,
+                        lang,
+                        imports_joined,
+                        is_client_component,
+                        is_server_action,
+                        is_isolated_relay,
+                        has_file_forge_wrapper,
+                        catalog,
+                        functions,
+                        local_findings,
+                        covered_ranges,
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    let is_fn = match lang {
+        Language::Python => kind == "function_definition",
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            kind == "function_declaration" || kind == "method_definition"
+        }
+        Language::Rust => kind == "function_item",
+        Language::Go => kind == "function_declaration" || kind == "method_declaration",
+        _ => false,
+    };
+
+    if is_fn {
+        // For Rust, gather preceding sibling attribute_item nodes
+        let mut attrs = Vec::new();
+        if lang == Language::Rust {
+            let mut prev = node.prev_sibling();
+            while let Some(sib) = prev {
+                if sib.kind() == "attribute_item" {
+                    attrs.push(node_text(sib, bytes).to_string());
+                    prev = sib.prev_sibling();
+                } else {
+                    break;
+                }
+            }
+        }
+        covered_ranges.push((node.start_byte(), node.end_byte()));
+        let finfo = analyze_function_node(
+            node,
+            &attrs,
+            None,
+            bytes,
+            source,
+            rel_path,
+            lang,
+            imports_joined,
+            is_client_component,
+            is_server_action,
+            is_isolated_relay,
+            has_file_forge_wrapper,
+            catalog,
+            local_findings,
+        );
+        functions.push(finfo);
+        let mut c2 = node.walk();
+        for child in node.children(&mut c2) {
+            extract_functions_recursive(
+                child,
+                bytes,
+                source,
+                rel_path,
+                lang,
+                imports_joined,
+                is_client_component,
+                is_server_action,
+                is_isolated_relay,
+                has_file_forge_wrapper,
+                catalog,
+                functions,
+                local_findings,
+                covered_ranges,
+            );
+        }
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_functions_recursive(
+            child,
+            bytes,
+            source,
+            rel_path,
+            lang,
+            imports_joined,
+            is_client_component,
+            is_server_action,
+            is_isolated_relay,
+            has_file_forge_wrapper,
+            catalog,
+            functions,
+            local_findings,
+            covered_ranges,
+        );
+    }
+}
+
+fn classify_js_registration_call(callee: &str) -> Option<EntrypointKind> {
+    let lower = callee.to_ascii_lowercase();
+    if lower.ends_with(".tool")
+        || lower.ends_with(".registertool")
+        || lower == "tool"
+        || lower.ends_with(".addtool")
+    {
+        return Some(EntrypointKind::AiTool);
+    }
+    if (lower.ends_with(".post")
+        || lower.ends_with(".put")
+        || lower.ends_with(".patch")
+        || lower.ends_with(".delete")
+        || lower.ends_with(".get"))
+        && (lower.starts_with("app.")
+            || lower.starts_with("router.")
+            || lower.starts_with("server.")
+            || lower.starts_with("fastify.")
+            || lower.starts_with("hono.")
+            || lower.starts_with("api."))
+    {
+        return Some(EntrypointKind::HttpRoute);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_function_node(
+    fn_node: Node<'_>,
+    decorators: &[String],
+    override_name: Option<String>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    imports_joined: &str,
+    is_client_component: bool,
+    is_server_action: bool,
+    is_isolated_relay: bool,
+    has_file_forge_wrapper: bool,
+    catalog: &SinkCatalog,
+    local_findings: &mut Vec<Finding>,
+) -> FunctionInfo {
+    let name = override_name.unwrap_or_else(|| {
+        fn_node
+            .child_by_field_name("name")
+            .map(|n| node_text(n, bytes).to_string())
+            .unwrap_or_else(|| format!("<anon:{}>", fn_node.start_position().row + 1))
+    });
+    let start_line = fn_node.start_position().row + 1;
+    let end_line = fn_node.end_position().row + 1;
+    let body_text = node_text(fn_node, bytes);
+    let params = extract_params(fn_node, bytes, lang);
+
+    // Detect entrypoints from decorators, file path conventions, and function name
+    let (entrypoints, entrypoint_label, ai_tool_framework, is_read_only_http_get, is_auth_or_health_route) =
+        detect_entrypoints(&name, decorators, rel_path, lang, is_server_action);
+
+    // Walk AST inside function for calls, env accesses, silent catches, float math, TOCTOU, injections
+    let mut calls = Vec::new();
+    let mut env_accesses = Vec::new();
+    let mut device_accesses = Vec::new();
+
+    walk_body_ast(
+        fn_node,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        imports_joined,
+        is_client_component,
+        has_file_forge_wrapper,
+        catalog,
+        false,
+        true,
+        &mut calls,
+        &mut env_accesses,
+        &mut device_accesses,
+        local_findings,
+    );
+
+    let has_auth_guard = contains_any_symbol(body_text, &catalog.auth_guards.symbols)
+        || decorators
+            .iter()
+            .any(|d| contains_any_symbol(d, &catalog.auth_guards.symbols));
+    let has_tx_lock = contains_any_symbol(body_text, &catalog.transaction_locks.symbols);
+    let has_idempotency_guard = contains_any_symbol(body_text, &catalog.idempotency_guards.symbols);
+    let has_rate_limit_guard = contains_any_symbol(body_text, &catalog.rate_limit_guards.symbols)
+        || decorators
+            .iter()
+            .any(|d| contains_any_symbol(d, &catalog.rate_limit_guards.symbols));
+    let has_forge_wrapper =
+        has_file_forge_wrapper || contains_any_symbol(body_text, &catalog.verified_wrappers.symbols);
+    let has_numeric_clamp = detect_numeric_clamp(body_text);
+
+    // Check indirect prompt-to-tool taint
+    let has_llm_tool_binding = calls.iter().any(|c| {
+        let low = c.callee.to_ascii_lowercase();
+        let is_llm = low.contains("completions.create")
+            || low.contains("messages.create")
+            || low.contains("responses.create")
+            || low.contains("generatetext")
+            || low.contains("streamtext")
+            || low.contains("bind_tools")
+            || low.ends_with("agent");
+        is_llm
+            && (c.args_text.contains("tools=")
+                || c.args_text.contains("tools:")
+                || c.args_text.contains("functions=")
+                || low.contains("bind_tools"))
+    });
+    let has_external_untrusted_input = detect_external_untrusted_input(body_text, &params);
+
+    if has_llm_tool_binding && has_external_untrusted_input && !has_forge_wrapper {
+        let line = calls
+            .iter()
+            .find(|c| {
+                c.args_text.contains("tools=")
+                    || c.args_text.contains("tools:")
+                    || c.callee.to_ascii_lowercase().contains("bind_tools")
+            })
+            .map(|c| c.line)
+            .unwrap_or(start_line);
+        let (matched_code, snippet) = extract_snippet(source, line);
+        local_findings.push(Finding {
+            rule_id: "AI_PROMPT_TO_TOOL_TAINT".to_string(),
+            title: format!(
+                "Untrusted external input reaches tool-enabled LLM call in `{name}`"
+            ),
+            severity: Severity::Critical,
+            domain: DomainPack::AiMcpAgent,
+            file: rel_path.to_string(),
+            line,
+            matched_code,
+            snippet,
+            attack_vector: "Indirect prompt injection embedded in untrusted external data (HTTP body, email, webpage, issue, or scraped content) can hijack the model into invoking attached tools with attacker-controlled arguments.".to_string(),
+            rationale: format!(
+                "Function `{name}` ingests external/user content and passes `tools` to an LLM API without Forge airlock mediation."
+            ),
+            remediation: "Separate untrusted data retrieval from privileged tool execution, validate tool intents through a Forge airlock kernel, and enforce hard numeric/resource bounds outside the LLM.".to_string(),
+            call_chain: vec![format!("{name} ({rel_path}:{line})")],
+            sink_category: Some(SinkCategory::PaidLlmApi),
+        });
+    }
+
+    // Check TOCTOU Read-Modify-Write race inside function
+    check_toctou_race(
+        fn_node,
+        &name,
+        body_text,
+        &calls,
+        has_tx_lock,
+        has_forge_wrapper,
+        source,
+        rel_path,
+        local_findings,
+    );
+
+    // Check Float math on money / dosages inside non-UI backend code
+    if !is_client_component {
+        check_float_money_dosage(fn_node, bytes, source, rel_path, lang, local_findings);
+    }
+
+    // Key & Process Isolation audit: untrusted route/AI surface directly reading high-privilege secrets or /dev/tty*
+    let is_untrusted_surface = !is_isolated_relay
+        && (!entrypoints.is_empty()
+            || is_client_component
+            || rel_path.to_ascii_lowercase().contains("/api/")
+            || rel_path.to_ascii_lowercase().contains("route.")
+            || rel_path.to_ascii_lowercase().contains("agent")
+            || rel_path.to_ascii_lowercase().contains("mcp"));
+
+    if is_untrusted_surface && !has_forge_wrapper {
+        for env_acc in &env_accesses {
+            if catalog
+                .secrets
+                .high_privilege_env
+                .iter()
+                .any(|s| s == &env_acc.var_name)
+            {
+                let (matched_code, snippet) = extract_snippet(source, env_acc.line);
+                local_findings.push(Finding {
+                    rule_id: "KEY_ISOLATION_VIOLATION".to_string(),
+                    title: format!(
+                        "Untrusted surface `{name}` directly reads `{}` in-process",
+                        env_acc.var_name
+                    ),
+                    severity: Severity::High,
+                    domain: if env_acc.var_name.contains("STRIPE")
+                        || env_acc.var_name.contains("TWILIO")
+                        || env_acc.var_name.contains("PLAID")
+                    {
+                        DomainPack::CommerceLedger
+                    } else {
+                        DomainPack::WebAuthSupabase
+                    },
+                    file: rel_path.to_string(),
+                    line: env_acc.line,
+                    matched_code,
+                    snippet,
+                    attack_vector: format!(
+                        "Holding `{}` in the same process memory as web routes or AI agents allows any SSRF, template injection, prompt injection, or dependency compromise to exfiltrate the secret and bypass all business-logic invariants.",
+                        env_acc.var_name
+                    ),
+                    rationale: format!(
+                        "Function `{name}` on an untrusted application/AI surface reads `{}` directly instead of delegating to an isolated forge-relay sidecar.",
+                        env_acc.var_name
+                    ),
+                    remediation: format!(
+                        "Remove `{}` from the web/AI process environment; keep the secret exclusively inside `forge-relay` and require signed Forge batons before executing privileged actions.",
+                        env_acc.var_name
+                    ),
+                    call_chain: vec![format!("{name} ({rel_path}:{})", env_acc.line)],
+                    sink_category: None,
+                });
+            }
+        }
+    }
+
+    if !is_isolated_relay && !has_forge_wrapper {
+        for (line, dev_path) in &device_accesses {
+            let (matched_code, snippet) = extract_snippet(source, *line);
+            local_findings.push(Finding {
+                rule_id: "KEY_ISOLATION_HARDWARE_DEV".to_string(),
+                title: format!(
+                    "Direct raw hardware device access `{dev_path}` in `{name}` without Forge airlock"
+                ),
+                severity: Severity::High,
+                domain: DomainPack::CyberPhysicalHardware,
+                file: rel_path.to_string(),
+                line: *line,
+                matched_code,
+                snippet,
+                attack_vector: format!(
+                    "Opening `{dev_path}` directly from application/agent code lets buggy logic or compromised prompts issue unverified physical actuator commands without hardware-enforced safety envelopes."
+                ),
+                rationale: format!(
+                    "Code references raw device path `{dev_path}` outside an isolated forge-relay/actuator sidecar."
+                ),
+                remediation: "Isolate serial/CAN/GPIO device ownership inside a verified forge-relay process gated by a formally verified safety kernel.".to_string(),
+                call_chain: vec![format!("{name} ({rel_path}:{line})")],
+                sink_category: Some(SinkCategory::HardwareActuator),
+            });
+        }
+    }
+
+    // Check missing HTTP timeout inside function (server-side only)
+    if !is_client_component {
+        check_missing_http_timeouts(&calls, body_text, source, rel_path, lang, local_findings);
+    }
+
+    FunctionInfo {
+        name,
+        start_line,
+        end_line,
+        params,
+        entrypoints,
+        entrypoint_label,
+        ai_tool_framework,
+        calls,
+        env_accesses,
+        has_auth_guard,
+        has_tx_lock,
+        has_idempotency_guard,
+        has_rate_limit_guard,
+        has_forge_wrapper,
+        has_numeric_clamp,
+        has_llm_tool_binding,
+        has_external_untrusted_input,
+        is_read_only_http_get,
+        is_auth_or_health_route,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_module_scope(
+    root: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    imports_joined: &str,
+    is_client_component: bool,
+    is_isolated_relay: bool,
+    has_file_forge_wrapper: bool,
+    catalog: &SinkCatalog,
+    covered_ranges: &[(usize, usize)],
+    local_findings: &mut Vec<Finding>,
+) -> FunctionInfo {
+    let mut calls = Vec::new();
+    let mut env_accesses = Vec::new();
+    let mut device_accesses = Vec::new();
+
+    walk_module_outside_functions(
+        root,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        imports_joined,
+        is_client_component,
+        has_file_forge_wrapper,
+        catalog,
+        covered_ranges,
+        &mut calls,
+        &mut env_accesses,
+        &mut device_accesses,
+        local_findings,
+    );
+
+    if !is_isolated_relay && !has_file_forge_wrapper {
+        let lower_path = rel_path.to_ascii_lowercase();
+        let is_route_or_ai = lower_path.contains("/api/")
+            || lower_path.contains("route.")
+            || lower_path.contains("agent")
+            || lower_path.contains("mcp");
+        if is_route_or_ai {
+            for env_acc in &env_accesses {
+                if catalog
+                    .secrets
+                    .high_privilege_env
+                    .iter()
+                    .any(|s| s == &env_acc.var_name)
+                {
+                    let (matched_code, snippet) = extract_snippet(source, env_acc.line);
+                    local_findings.push(Finding {
+                        rule_id: "KEY_ISOLATION_VIOLATION".to_string(),
+                        title: format!(
+                            "Untrusted module `{rel_path}` directly reads `{}` at module scope",
+                            env_acc.var_name
+                        ),
+                        severity: Severity::High,
+                        domain: if env_acc.var_name.contains("STRIPE")
+                            || env_acc.var_name.contains("TWILIO")
+                        {
+                            DomainPack::CommerceLedger
+                        } else {
+                            DomainPack::WebAuthSupabase
+                        },
+                        file: rel_path.to_string(),
+                        line: env_acc.line,
+                        matched_code,
+                        snippet,
+                        attack_vector: format!(
+                            "Loading `{}` directly in a web/API/AI module exposes live credentials to in-process memory compromise and bypasses airlock mediation.",
+                            env_acc.var_name
+                        ),
+                        rationale: format!(
+                            "Module-level code on an untrusted web/AI surface accesses `{}`.",
+                            env_acc.var_name
+                        ),
+                        remediation: format!(
+                            "Move `{}` into an isolated `forge-relay` sidecar and invoke privileged actions via signed Forge batons.",
+                            env_acc.var_name
+                        ),
+                        call_chain: vec![format!("<module> ({rel_path}:{})", env_acc.line)],
+                        sink_category: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if !is_client_component {
+        check_missing_http_timeouts(&calls, source, source, rel_path, lang, local_findings);
+    }
+
+    FunctionInfo {
+        name: "<module>".to_string(),
+        start_line: 1,
+        end_line: source.lines().count().max(1),
+        params: Vec::new(),
+        entrypoints: Vec::new(),
+        entrypoint_label: String::new(),
+        ai_tool_framework: None,
+        calls,
+        env_accesses,
+        has_auth_guard: contains_any_symbol(source, &catalog.auth_guards.symbols),
+        has_tx_lock: contains_any_symbol(source, &catalog.transaction_locks.symbols),
+        has_idempotency_guard: contains_any_symbol(source, &catalog.idempotency_guards.symbols),
+        has_rate_limit_guard: contains_any_symbol(source, &catalog.rate_limit_guards.symbols),
+        has_forge_wrapper: has_file_forge_wrapper,
+        has_numeric_clamp: false,
+        has_llm_tool_binding: false,
+        has_external_untrusted_input: false,
+        is_read_only_http_get: false,
+        is_auth_or_health_route: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_module_outside_functions(
+    node: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    imports_joined: &str,
+    is_client_component: bool,
+    has_file_forge_wrapper: bool,
+    catalog: &SinkCatalog,
+    covered_ranges: &[(usize, usize)],
+    calls: &mut Vec<CallSite>,
+    env_accesses: &mut Vec<EnvAccess>,
+    device_accesses: &mut Vec<(usize, String)>,
+    local_findings: &mut Vec<Finding>,
+) {
+    let sb = node.start_byte();
+    let eb = node.end_byte();
+    if covered_ranges
+        .iter()
+        .any(|&(cs, ce)| sb >= cs && eb <= ce)
+    {
+        return;
+    }
+
+    inspect_ast_node(
+        node,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        imports_joined,
+        is_client_component,
+        has_file_forge_wrapper,
+        catalog,
+        false,
+        calls,
+        env_accesses,
+        device_accesses,
+        local_findings,
+    );
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_module_outside_functions(
+            child,
+            bytes,
+            source,
+            rel_path,
+            lang,
+            imports_joined,
+            is_client_component,
+            has_file_forge_wrapper,
+            catalog,
+            covered_ranges,
+            calls,
+            env_accesses,
+            device_accesses,
+            local_findings,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_body_ast(
+    node: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    imports_joined: &str,
+    is_client_component: bool,
+    has_file_forge_wrapper: bool,
+    catalog: &SinkCatalog,
+    in_silent_try: bool,
+    is_root: bool,
+    calls: &mut Vec<CallSite>,
+    env_accesses: &mut Vec<EnvAccess>,
+    device_accesses: &mut Vec<(usize, String)>,
+    local_findings: &mut Vec<Finding>,
+) {
+    let kind = node.kind();
+
+    // Stop at nested function boundaries so inner tools/routes are owned exclusively by their own FunctionInfo
+    if !is_root {
+        let is_nested_fn = match lang {
+            Language::Python => kind == "function_definition" || kind == "decorated_definition",
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                kind == "function_declaration" || kind == "method_definition"
+            }
+            Language::Rust => kind == "function_item",
+            Language::Go => kind == "function_declaration" || kind == "method_declaration",
+            _ => false,
+        };
+        if is_nested_fn {
+            return;
+        }
+        if matches!(
+            lang,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) && kind == "call_expression"
+        {
+            if let Some(callee_node) = node.child_by_field_name("function") {
+                let callee = normalize_callee(node_text(callee_node, bytes));
+                if classify_js_registration_call(&callee).is_some() {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Detect `try ... except/catch` with silent handler so we only flag swallowing when a real sink runs inside!
+    if kind == "try_statement" {
+        let silent_catch_line = find_silent_catch_line(node, bytes, lang);
+        let try_child_silent = in_silent_try || silent_catch_line.is_some();
+        let before_calls = calls.len();
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            let ck = child.kind();
+            let is_handler = ck == "except_clause" || ck == "catch_clause";
+            walk_body_ast(
+                child,
+                bytes,
+                source,
+                rel_path,
+                lang,
+                imports_joined,
+                is_client_component,
+                has_file_forge_wrapper,
+                catalog,
+                if is_handler { in_silent_try } else { try_child_silent },
+                false,
+                calls,
+                env_accesses,
+                device_accesses,
+                local_findings,
+            );
+        }
+
+        if let Some(catch_line) = silent_catch_line {
+            let swallowed_sink = calls[before_calls..].iter().find(|c| {
+                c.sink_match.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.category,
+                        SinkCategory::Payment
+                            | SinkCategory::DbMutation
+                            | SinkCategory::OutboundComms
+                            | SinkCategory::HardwareActuator
+                    )
+                })
+            });
+            if let Some(sink_call) = swallowed_sink {
+                let (matched_code, snippet) = extract_snippet(source, catch_line);
+                local_findings.push(Finding {
+                    rule_id: "SILENT_ERROR_SWALLOW".to_string(),
+                    title: format!(
+                        "Silent exception swallowing around critical sink `{}`",
+                        sink_call.callee
+                    ),
+                    severity: Severity::High,
+                    domain: sink_call
+                        .sink_match
+                        .as_ref()
+                        .map(|m| m.domain)
+                        .unwrap_or(DomainPack::WebAuthSupabase),
+                    file: rel_path.to_string(),
+                    line: catch_line,
+                    matched_code,
+                    snippet,
+                    attack_vector: format!(
+                        "Swallowing exceptions after invoking `{}` silently hides failed charges, partial DB writes, or rejected actuator commands, causing ledger drift or orphaned holds.",
+                        sink_call.callee
+                    ),
+                    rationale: format!(
+                        "Empty/pass error handler at line {catch_line} wraps critical sink `{}` (line {}).",
+                        sink_call.callee, sink_call.line
+                    ),
+                    remediation: "Propagate the error, trigger compensating rollback/saga abort, or emit a structured failure with retry/dead-letter handling.".to_string(),
+                    call_chain: vec![format!("{} ({rel_path}:{})", sink_call.callee, sink_call.line)],
+                    sink_category: sink_call.sink_match.as_ref().map(|m| m.category),
+                });
+            }
+        }
+        return;
+    }
+
+    inspect_ast_node(
+        node,
+        bytes,
+        source,
+        rel_path,
+        lang,
+        imports_joined,
+        is_client_component,
+        has_file_forge_wrapper,
+        catalog,
+        in_silent_try,
+        calls,
+        env_accesses,
+        device_accesses,
+        local_findings,
+    );
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_body_ast(
+            child,
+            bytes,
+            source,
+            rel_path,
+            lang,
+            imports_joined,
+            is_client_component,
+            has_file_forge_wrapper,
+            catalog,
+            in_silent_try,
+            false,
+            calls,
+            env_accesses,
+            device_accesses,
+            local_findings,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_ast_node(
+    node: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    imports_joined: &str,
+    is_client_component: bool,
+    _has_file_forge_wrapper: bool,
+    catalog: &SinkCatalog,
+    in_silent_try: bool,
+    calls: &mut Vec<CallSite>,
+    env_accesses: &mut Vec<EnvAccess>,
+    device_accesses: &mut Vec<(usize, String)>,
+    local_findings: &mut Vec<Finding>,
+) {
+    let kind = node.kind();
+
+    // 1. Env var reads (`process.env.X`, `os.environ["X"]`, `os.getenv("X")`, `env::var("X")`, `os.Getenv("X")`)
+    if let Some(env_acc) = extract_env_access(node, bytes, lang) {
+        env_accesses.push(env_acc);
+    }
+
+    // 2. Call expressions (`call`, `call_expression`, `new_expression`, Rust `macro_invocation`)
+    let is_call = match lang {
+        Language::Python => kind == "call",
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            kind == "call_expression" || kind == "new_expression"
+        }
+        Language::Rust => kind == "call_expression" || kind == "macro_invocation",
+        Language::Go => kind == "call_expression",
+        _ => false,
+    };
+
+    if !is_call {
+        return;
+    }
+
+    let line = node.start_position().row + 1;
+    let raw_callee = if kind == "new_expression" {
+        node.child_by_field_name("constructor")
+            .map(|n| format!("new {}", normalize_callee(node_text(n, bytes))))
+            .unwrap_or_default()
+    } else if kind == "macro_invocation" {
+        node.child_by_field_name("macro")
+            .map(|n| format!("{}!", normalize_callee(node_text(n, bytes))))
+            .unwrap_or_default()
+    } else {
+        node.child_by_field_name("function")
+            .map(|n| normalize_callee(node_text(n, bytes)))
+            .unwrap_or_default()
+    };
+
+    if raw_callee.is_empty() {
+        return;
+    }
+
+    let args_node = node.child_by_field_name("arguments");
+    let args_text = args_node
+        .map(|a| node_text(a, bytes).to_string())
+        .unwrap_or_else(|| node_text(node, bytes).to_string());
+
+    let (has_dynamic_arg, is_first_arg_literal) = inspect_call_args(args_node, bytes, lang);
+
+    // Detect JS promise `.catch(() => {})` around a critical sink chain
+    if matches!(
+        lang,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) && raw_callee.ends_with(".catch")
+        && is_noop_js_catch(&args_text)
+    {
+        let full_text = node_text(node, bytes);
+        if classify_sink_call(full_text, full_text, lang, imports_joined, catalog).is_some() {
+            let (matched_code, snippet) = extract_snippet(source, line);
+            local_findings.push(Finding {
+                rule_id: "SILENT_ERROR_SWALLOW".to_string(),
+                title: "Silent `.catch(() => {})` swallows failure on critical sink promise".to_string(),
+                severity: Severity::High,
+                domain: DomainPack::WebAuthSupabase,
+                file: rel_path.to_string(),
+                line,
+                matched_code,
+                snippet,
+                attack_vector: "Ignoring rejected promises on payment, database, or comms calls hides partial failures and breaks transactional invariants.".to_string(),
+                rationale: "Promise chain terminates in a no-op `.catch(() => {})` handler.".to_string(),
+                remediation: "Handle the rejection explicitly, log with correlation ID, and execute rollback/compensation.".to_string(),
+                call_chain: vec![format!(".catch ({rel_path}:{line})")],
+                sink_category: None,
+            });
+        }
+    }
+
+    // Detect JS Supabase `createBucket(..., { public: true })`
+    if raw_callee.ends_with("createBucket") && args_text.contains("public") && args_text.contains("true")
+    {
+        let (matched_code, snippet) = extract_snippet(source, line);
+        local_findings.push(Finding {
+            rule_id: "PUBLIC_STORAGE_BUCKET".to_string(),
+            title: "Supabase storage bucket created with `public: true`".to_string(),
+            severity: Severity::High,
+            domain: DomainPack::WebAuthSupabase,
+            file: rel_path.to_string(),
+            line,
+            matched_code,
+            snippet,
+            attack_vector: "Public storage buckets expose uploaded files to unauthenticated direct URL downloads.".to_string(),
+            rationale: "`createBucket` sets `public: true`.".to_string(),
+            remediation: "Create private buckets (`public: false`) and serve authorized files with short-lived signed URLs.".to_string(),
+            call_chain: vec![format!("{raw_callee} ({rel_path}:{line})")],
+            sink_category: Some(SinkCategory::DbMutation),
+        });
+    }
+
+    // High-precision raw hardware device opening check (only on actual open/connect/serial/CAN calls, never `--help` or `glob`!)
+    let clow_dev = raw_callee.to_ascii_lowercase();
+    let is_dev_open = clow_dev == "open"
+        || clow_dev == "os.open"
+        || clow_dev.ends_with(".serial")
+        || clow_dev == "serial"
+        || clow_dev.ends_with("mavlink_connection")
+        || clow_dev.ends_with("can.bus")
+        || clow_dev.ends_with("file::open")
+        || clow_dev.ends_with("serialport");
+    if is_dev_open {
+        for dev in &catalog.secrets.device_paths {
+            if args_text.contains(dev) {
+                device_accesses.push((line, dev.clone()));
+                break;
+            }
+        }
+    }
+
+    // Classify critical sink
+    let sink_match = classify_sink_call(&raw_callee, &args_text, lang, imports_joined, catalog);
+
+    // Classic injections & dynamic escape checks (AST-verified, zero comment noise)
+    check_injection_call(
+        &raw_callee,
+        &args_text,
+        args_node,
+        has_dynamic_arg,
+        is_first_arg_literal,
+        line,
+        source,
+        rel_path,
+        lang,
+        is_client_component,
+        local_findings,
+    );
+
+    calls.push(CallSite {
+        callee: raw_callee,
+        line,
+        args_text,
+        has_dynamic_arg,
+        is_first_arg_literal,
+        sink_match,
+        inside_silent_catch: in_silent_try,
+    });
+}
+
+fn normalize_callee(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join("")
+}
+
+fn extract_params(fn_node: Node<'_>, bytes: &[u8], lang: Language) -> Vec<ParamInfo> {
+    let mut out = Vec::new();
+    let params_node = fn_node
+        .child_by_field_name("parameters")
+        .or_else(|| fn_node.child_by_field_name("parameter"));
+    let Some(pnode) = params_node else {
+        return out;
+    };
+    let mut cursor = pnode.walk();
+    for child in pnode.children(&mut cursor) {
+        let kind = child.kind();
+        let text = node_text(child, bytes).trim();
+        if text.is_empty()
+            || text == "("
+            || text == ")"
+            || text == ","
+            || text == "self"
+            || text == "cls"
+            || text == "&self"
+            || text == "&mut self"
+        {
+            continue;
+        }
+        let (name, type_hint) = match lang {
+            Language::Python => {
+                if kind == "typed_parameter" || kind == "typed_default_parameter" {
+                    let parts: Vec<&str> = text.splitn(2, ':').collect();
+                    let pname = parts[0].trim().trim_start_matches('*').to_string();
+                    let ptype = parts
+                        .get(1)
+                        .map(|s| s.split('=').next().unwrap_or("").trim().to_string())
+                        .unwrap_or_default();
+                    (pname, ptype)
+                } else {
+                    let pname = text
+                        .split('=')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches('*')
+                        .to_string();
+                    (pname, String::new())
+                }
+            }
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                let parts: Vec<&str> = text.splitn(2, ':').collect();
+                let pname = parts[0]
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('?')
+                    .to_string();
+                let ptype = parts
+                    .get(1)
+                    .map(|s| s.split('=').next().unwrap_or("").trim().to_string())
+                    .unwrap_or_default();
+                (pname, ptype)
+            }
+            Language::Rust => {
+                let parts: Vec<&str> = text.splitn(2, ':').collect();
+                (
+                    parts[0].trim().trim_start_matches("mut ").to_string(),
+                    parts.get(1).map(|s| s.trim().to_string()).unwrap_or_default(),
+                )
+            }
+            Language::Go => {
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    (parts[0].to_string(), parts[1..].join(" "))
+                } else {
+                    (text.to_string(), String::new())
+                }
+            }
+            _ => (text.to_string(), String::new()),
+        };
+        if !name.is_empty() && name != "self" && name != "cls" && !name.starts_with('{') {
+            out.push(ParamInfo { name, type_hint });
+        }
+    }
+    out
+}
+
+fn detect_entrypoints(
+    name: &str,
+    decorators: &[String],
+    rel_path: &str,
+    lang: Language,
+    is_server_action: bool,
+) -> (Vec<EntrypointKind>, String, Option<String>, bool, bool) {
+    let mut kinds = Vec::new();
+    let mut label = String::new();
+    let mut ai_framework: Option<String> = None;
+    let mut is_read_only_get = false;
+
+    let lower_path = rel_path.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+
+    let is_auth_or_health = lower_path.contains("/auth/")
+        || lower_path.contains("login")
+        || lower_path.contains("signup")
+        || lower_path.contains("sign-in")
+        || lower_path.contains("sign-up")
+        || lower_path.contains("signin")
+        || lower_path.contains("callback")
+        || lower_path.contains("health")
+        || lower_name.contains("login")
+        || lower_name.contains("signup")
+        || lower_name.contains("signin")
+        || lower_name.contains("register")
+        || lower_name.contains("health")
+        || lower_name.contains("ping")
+        || lower_name.contains("oauth");
+
+    // Decorator-based detection (Python & Rust)
+    for dec in decorators {
+        let dlow = dec.to_ascii_lowercase();
+        if dlow.contains(".tool")
+            || dlow == "@tool"
+            || dlow.starts_with("@tool(")
+            || dlow.contains("function_tool")
+            || dlow.contains("beta_tool")
+            || dlow.contains("#[tool")
+        {
+            if !kinds.contains(&EntrypointKind::AiTool) {
+                kinds.push(EntrypointKind::AiTool);
+            }
+            label = dec.trim().to_string();
+            ai_framework = Some(if dlow.contains("mcp") {
+                "FastMCP / MCP".to_string()
+            } else if dlow.contains("function_tool") {
+                "OpenAI Agents SDK".to_string()
+            } else {
+                "LangChain / AI Tool".to_string()
+            });
+        }
+        if dlow.contains(".post(")
+            || dlow.contains(".put(")
+            || dlow.contains(".patch(")
+            || dlow.contains(".delete(")
+            || dlow.contains(".route(")
+            || dlow.contains("#[post(")
+            || dlow.contains("#[put(")
+            || dlow.contains("#[delete(")
+        {
+            if !kinds.contains(&EntrypointKind::HttpRoute) {
+                kinds.push(EntrypointKind::HttpRoute);
+            }
+            if label.is_empty() {
+                label = dec.trim().to_string();
+            }
+        } else if dlow.contains(".get(") || dlow.contains("#[get(") {
+            if !kinds.contains(&EntrypointKind::HttpRoute) {
+                kinds.push(EntrypointKind::HttpRoute);
+            }
+            is_read_only_get = true;
+            if label.is_empty() {
+                label = dec.trim().to_string();
+            }
+        }
+        if dlow.contains("celery")
+            || dlow.contains("shared_task")
+            || dlow.contains(".task")
+            || dlow.contains("cron")
+            || dlow.contains("scheduled")
+        {
+            if !kinds.contains(&EntrypointKind::CronWorker) {
+                kinds.push(EntrypointKind::CronWorker);
+            }
+            if label.is_empty() {
+                label = dec.trim().to_string();
+            }
+        }
+    }
+
+    // Next.js App Router / Pages API Router / Server Actions
+    if matches!(
+        lang,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+    ) {
+        if lower_path.contains("/api/") && lower_path.contains("route.") {
+            if matches!(name, "POST" | "PUT" | "PATCH" | "DELETE") {
+                if !kinds.contains(&EntrypointKind::HttpRoute) {
+                    kinds.push(EntrypointKind::HttpRoute);
+                }
+                label = format!("{name} {rel_path}");
+            } else if name == "GET" {
+                if !kinds.contains(&EntrypointKind::HttpRoute) {
+                    kinds.push(EntrypointKind::HttpRoute);
+                }
+                is_read_only_get = true;
+                label = format!("GET {rel_path}");
+            }
+        } else if lower_path.contains("pages/api/") && (lower_name == "handler" || lower_name == "default") {
+            if !kinds.contains(&EntrypointKind::HttpRoute) {
+                kinds.push(EntrypointKind::HttpRoute);
+            }
+            label = format!("API {rel_path}");
+        } else if is_server_action && !lower_name.starts_with('_') {
+            if !kinds.contains(&EntrypointKind::HttpRoute) {
+                kinds.push(EntrypointKind::HttpRoute);
+            }
+            label = format!("ServerAction {name}");
+        }
+    }
+
+    // Webhook / Queue consumer detection
+    if lower_path.contains("webhook")
+        || lower_name.contains("webhook")
+        || lower_name.contains("stripe_hook")
+        || lower_name.contains("twilio_hook")
+        || lower_name.contains("handle_sqs")
+        || lower_name.contains("consume_kafka")
+        || lower_name.contains("process_event")
+    {
+        if !kinds.contains(&EntrypointKind::Webhook) {
+            kinds.push(EntrypointKind::Webhook);
+        }
+        if label.is_empty() {
+            label = format!("Webhook {name}");
+        }
+    }
+
+    (kinds, label, ai_framework, is_read_only_get, is_auth_or_health)
+}
+
+fn extract_env_access(node: Node<'_>, bytes: &[u8], lang: Language) -> Option<EnvAccess> {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+    match lang {
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+            if kind == "member_expression" =>
+        {
+            let txt = node_text(node, bytes);
+            if let Some(rest) = txt.strip_prefix("process.env.") {
+                if rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !rest.is_empty() {
+                    return Some(EnvAccess {
+                        var_name: rest.to_string(),
+                        line,
+                    });
+                }
+            }
+        }
+        Language::Python => {
+            if kind == "subscript" {
+                let txt = node_text(node, bytes);
+                if txt.starts_with("os.environ[") {
+                    if let Some(var) = extract_quoted_inner(txt) {
+                        return Some(EnvAccess {
+                            var_name: var,
+                            line,
+                        });
+                    }
+                }
+            } else if kind == "call" {
+                if let Some(fnode) = node.child_by_field_name("function") {
+                    let ftxt = node_text(fnode, bytes);
+                    if ftxt == "os.getenv" || ftxt == "os.environ.get" {
+                        if let Some(anode) = node.child_by_field_name("arguments") {
+                            if let Some(var) = extract_quoted_inner(node_text(anode, bytes)) {
+                                return Some(EnvAccess {
+                                    var_name: var,
+                                    line,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Language::Rust if kind == "call_expression" => {
+            if let Some(fnode) = node.child_by_field_name("function") {
+                let ftxt = node_text(fnode, bytes);
+                if ftxt == "env::var" || ftxt == "std::env::var" {
+                    if let Some(anode) = node.child_by_field_name("arguments") {
+                        if let Some(var) = extract_quoted_inner(node_text(anode, bytes)) {
+                            return Some(EnvAccess {
+                                var_name: var,
+                                line,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Language::Go if kind == "call_expression" => {
+            if let Some(fnode) = node.child_by_field_name("function") {
+                let ftxt = node_text(fnode, bytes);
+                if ftxt == "os.Getenv" || ftxt == "os.LookupEnv" {
+                    if let Some(anode) = node.child_by_field_name("arguments") {
+                        if let Some(var) = extract_quoted_inner(node_text(anode, bytes)) {
+                            return Some(EnvAccess {
+                                var_name: var,
+                                line,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn extract_quoted_inner(s: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        if let Some(start) = s.find(quote) {
+            let rest = &s[start + 1..];
+            if let Some(end) = rest.find(quote) {
+                let candidate = &rest[..end];
+                if !candidate.is_empty()
+                    && candidate
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn inspect_call_args(args_node: Option<Node<'_>>, bytes: &[u8], lang: Language) -> (bool, bool) {
+    let Some(anode) = args_node else {
+        return (false, false);
+    };
+    let mut has_dynamic = false;
+    let mut first_arg_literal = false;
+    let mut seen_first = false;
+
+    let mut cursor = anode.walk();
+    for child in anode.children(&mut cursor) {
+        let k = child.kind();
+        if k == "(" || k == ")" || k == "," {
+            continue;
+        }
+        let txt = node_text(child, bytes);
+        let is_lit = match lang {
+            Language::Python => k == "string" && !txt.starts_with("f\"") && !txt.starts_with("f'"),
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                k == "string" || (k == "template_string" && !txt.contains("${"))
+            }
+            Language::Rust => k == "string_literal",
+            Language::Go => k == "interpreted_string_literal" || k == "raw_string_literal",
+            _ => false,
+        };
+        if !seen_first {
+            seen_first = true;
+            first_arg_literal = is_lit;
+        }
+        if contains_dynamic_string_or_var(child, bytes, lang) {
+            has_dynamic = true;
+        }
+    }
+    (has_dynamic, first_arg_literal)
+}
+
+fn contains_dynamic_string_or_var(node: Node<'_>, bytes: &[u8], lang: Language) -> bool {
+    let k = node.kind();
+    let txt = node_text(node, bytes);
+    match lang {
+        Language::Python => {
+            if k == "interpolation"
+                || k == "binary_operator"
+                || k == "identifier"
+                || k == "attribute"
+                || k == "subscript"
+            {
+                return true;
+            }
+            if k == "string" && (txt.starts_with("f\"") || txt.starts_with("f'") || txt.starts_with("rf")) {
+                return true;
+            }
+            if k == "call" && txt.contains(".format(") {
+                return true;
+            }
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+            if (k == "template_string" && txt.contains("${"))
+                || k == "binary_expression"
+                || k == "identifier"
+                || k == "member_expression" =>
+        {
+            return true;
+        }
+        Language::Rust
+            if (k == "macro_invocation" && txt.starts_with("format!"))
+                || k == "identifier"
+                || k == "field_expression" =>
+        {
+            return true;
+        }
+        Language::Go
+            if (k == "call_expression" && txt.starts_with("fmt.Sprintf"))
+                || k == "binary_expression"
+                || k == "identifier"
+                || k == "selector_expression" =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if contains_dynamic_string_or_var(child, bytes, lang) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_sink_call(
+    callee: &str,
+    args_text: &str,
+    lang: Language,
+    imports_joined: &str,
+    catalog: &SinkCatalog,
+) -> Option<MatchedSink> {
+    let clow = callee.to_ascii_lowercase();
+
+    // Exclude harmless Stripe webhook signature verification from money-movement sinks
+    if clow.contains("webhooks.construct") || clow.contains("webhook.construct") {
+        return None;
+    }
+
+    // Precision guard for Prisma / Supabase / SQL ORM calls: ONLY mutations, NEVER read-only SELECT/find!
+    if clow.contains("prisma.") || clow.contains("supabase") {
+        let is_mutation = clow.ends_with(".create")
+            || clow.ends_with(".createmany")
+            || clow.ends_with(".update")
+            || clow.ends_with(".updatemany")
+            || clow.ends_with(".upsert")
+            || clow.ends_with(".delete")
+            || clow.ends_with(".deletemany")
+            || clow.ends_with(".insert")
+            || clow.ends_with(".rpc")
+            || clow.contains("$executeraw")
+            || clow.contains("$queryrawunsafe");
+        if !is_mutation {
+            return None;
+        }
+        return Some(MatchedSink {
+            rule_id: "SINK_DB_ORM_MUTATION".to_string(),
+            category: SinkCategory::DbMutation,
+            domain: DomainPack::WebAuthSupabase,
+            severity: Severity::High,
+            is_upsert_only: clow.ends_with(".upsert"),
+        });
+    }
+
+    // Disambiguate `messages.create`: Anthropic vs Twilio
+    if clow.ends_with("messages.create") {
+        if clow.contains("twilio") || (imports_joined.contains("twilio") && !imports_joined.contains("anthropic")) {
+            return Some(MatchedSink {
+                rule_id: "SINK_OUTBOUND_COMMS".to_string(),
+                category: SinkCategory::OutboundComms,
+                domain: DomainPack::CommerceLedger,
+                severity: Severity::High,
+                is_upsert_only: false,
+            });
+        }
+        if clow.contains("anthropic") || imports_joined.contains("anthropic") {
+            return Some(MatchedSink {
+                rule_id: "SINK_PAID_LLM_API".to_string(),
+                category: SinkCategory::PaidLlmApi,
+                domain: DomainPack::AiMcpAgent,
+                severity: Severity::High,
+                is_upsert_only: false,
+            });
+        }
+        return None;
+    }
+
+    // Precision guard for `eval`/`exec`/`Function`: exact standalone call, never `model.eval()` or `regex.exec()`!
+    if matches!(
+        callee,
+        "eval" | "builtins.eval" | "exec" | "builtins.exec" | "new Function" | "Function"
+    ) {
+        return Some(MatchedSink {
+            rule_id: "SINK_DYNAMIC_ESCAPE".to_string(),
+            category: SinkCategory::DynamicEscape,
+            domain: DomainPack::WebAuthSupabase,
+            severity: Severity::Critical,
+            is_upsert_only: false,
+        });
+    }
+
+    // Precision guard for `subprocess.*`: only a dynamic escape sink when `shell=True`!
+    if clow.starts_with("subprocess.") {
+        if args_text.contains("shell=True") || args_text.contains("shell = True") {
+            return Some(MatchedSink {
+                rule_id: "SINK_DYNAMIC_ESCAPE".to_string(),
+                category: SinkCategory::DynamicEscape,
+                domain: DomainPack::WebAuthSupabase,
+                severity: Severity::Critical,
+                is_upsert_only: false,
+            });
+        }
+        return None;
+    }
+
+    // Precision guard for `mavlink_connection`: only a live hardware actuator sink when opening a real serial/UDP/TCP link (not `.tlog` log replay!)
+    if clow.ends_with("mavlink_connection") {
+        let alow = args_text.to_ascii_lowercase();
+        let is_live_link = alow.contains("/dev/")
+            || alow.contains("udp")
+            || alow.contains("tcp")
+            || alow.contains("serial")
+            || alow.contains("baud")
+            || alow.contains("com");
+        if is_live_link {
+            return Some(MatchedSink {
+                rule_id: "SINK_HARDWARE_ACTUATOR".to_string(),
+                category: SinkCategory::HardwareActuator,
+                domain: DomainPack::CyberPhysicalHardware,
+                severity: Severity::Critical,
+                is_upsert_only: false,
+            });
+        }
+        return None;
+    }
+
+    // Precision guard for MCP/AI filesystem or repo mutation sinks (only in MCP/AI contexts!)
+    if (imports_joined.contains("mcp") || imports_joined.contains("modelcontextprotocol"))
+        && (clow.ends_with("writefile")
+            || clow.ends_with("writefilecontent")
+            || clow.ends_with("fs.unlink")
+            || clow.ends_with("fs.rm")
+            || clow == "shutil.rmtree"
+            || clow.ends_with("index.commit")
+            || clow.ends_with("index.reset")
+            || clow.ends_with("git.reset")
+            || clow.ends_with("git.clean"))
+    {
+        return Some(MatchedSink {
+            rule_id: "SINK_MCP_STATE_MUTATION".to_string(),
+            category: SinkCategory::DbMutation,
+            domain: DomainPack::AiMcpAgent,
+            severity: Severity::High,
+            is_upsert_only: false,
+        });
+    }
+
+    // Precision guard for `cursor.execute` / `cur.execute` / `sqlx::query`: skip pure SELECT reads
+    if clow.ends_with(".execute") || clow.starts_with("sqlx::query") {
+        let up = args_text.to_ascii_uppercase();
+        if (up.contains("SELECT ") && !up.contains("INSERT ") && !up.contains("UPDATE ") && !up.contains("DELETE "))
+            && !clow.contains("unsafe")
+        {
+            return None;
+        }
+    }
+
+    for rule in &catalog.sinks {
+        let cat = SinkCategory::from_tag(&rule.category);
+        if cat == SinkCategory::DynamicEscape {
+            // Handled cleanly for exact patterns below
+            for pat in &rule.patterns {
+                if matches!(pat.as_str(), "eval" | "exec" | "Function") || pat.starts_with("subprocess.") {
+                    continue;
+                }
+                if callee_matches_pattern(callee, pat, lang) {
+                    return Some(MatchedSink {
+                        rule_id: rule.id.clone(),
+                        category: cat,
+                        domain: DomainPack::from_tag(&rule.domain),
+                        severity: Severity::from_tag(&rule.severity),
+                        is_upsert_only: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        for pat in &rule.patterns {
+            if pat == "prisma." || pat.starts_with("supabase") || pat == "messages.create" {
+                continue;
+            }
+            if callee_matches_pattern(callee, pat, lang) {
+                return Some(MatchedSink {
+                    rule_id: rule.id.clone(),
+                    category: cat,
+                    domain: DomainPack::from_tag(&rule.domain),
+                    severity: Severity::from_tag(&rule.severity),
+                    is_upsert_only: clow.ends_with(".upsert"),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn callee_matches_pattern(callee: &str, pattern: &str, _lang: Language) -> bool {
+    if callee == pattern {
+        return true;
+    }
+    if callee.ends_with(pattern) {
+        let prefix_len = callee.len() - pattern.len();
+        if prefix_len == 0 {
+            return true;
+        }
+        let prev = callee.as_bytes()[prefix_len - 1];
+        return prev == b'.' || prev == b':' || prev == b' ' || prev == b')';
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_injection_call(
+    callee: &str,
+    args_text: &str,
+    args_node: Option<Node<'_>>,
+    has_dynamic_arg: bool,
+    is_first_arg_literal: bool,
+    line: usize,
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    is_client_component: bool,
+    findings: &mut Vec<Finding>,
+) {
+    let clow = callee.to_ascii_lowercase();
+
+    // 1. Command injection (`subprocess(..., shell=True)`, `os.system`, `os.popen`, `child_process.exec`/`execSync`)
+    let is_shell_exec = (clow.starts_with("subprocess.")
+        && (args_text.contains("shell=True") || args_text.contains("shell = True")))
+        || clow == "os.system"
+        || clow == "os.popen"
+        || clow == "child_process.exec"
+        || clow == "child_process.execsync"
+        || clow == "execsync";
+
+    if is_shell_exec && !is_first_arg_literal && has_dynamic_arg {
+        let (matched_code, snippet) = extract_snippet(source, line);
+        findings.push(Finding {
+            rule_id: "COMMAND_INJECTION".to_string(),
+            title: format!("Shell execution `{callee}` with dynamic command input"),
+            severity: Severity::Critical,
+            domain: DomainPack::WebAuthSupabase,
+            file: rel_path.to_string(),
+            line,
+            matched_code,
+            snippet,
+            attack_vector: format!(
+                "Passing dynamic or interpolated arguments to `{callee}` allows shell metacharacter injection (`;`, `|`, `$(...)`) and arbitrary OS command execution."
+            ),
+            rationale: format!(
+                "`{callee}` invokes a shell with a non-literal command expression."
+            ),
+            remediation: "Pass an explicit argument array without `shell=True` (`subprocess.run([cmd, arg], shell=False)` / `execFileSync`) and allowlist command arguments.".to_string(),
+            call_chain: vec![format!("{callee} ({rel_path}:{line})")],
+            sink_category: Some(SinkCategory::DynamicEscape),
+        });
+    }
+
+    // 2. Unsafe deserialization (`pickle.loads`/`load`, `yaml.load` without SafeLoader)
+    let is_pickle = clow == "pickle.loads" || clow == "pickle.load" || clow == "marshal.loads";
+    let is_unsafe_yaml = clow == "yaml.load"
+        && !args_text.contains("SafeLoader")
+        && !args_text.contains("CSafeLoader")
+        && !args_text.contains("BaseLoader");
+    if is_pickle || is_unsafe_yaml {
+        let (matched_code, snippet) = extract_snippet(source, line);
+        findings.push(Finding {
+            rule_id: "UNSAFE_DESERIALIZATION".to_string(),
+            title: format!("Unsafe deserialization via `{callee}`"),
+            severity: Severity::Critical,
+            domain: DomainPack::WebAuthSupabase,
+            file: rel_path.to_string(),
+            line,
+            matched_code,
+            snippet,
+            attack_vector: format!(
+                "Deserializing untrusted bytes with `{callee}` executes arbitrary Python objects/code during parsing (RCE)."
+            ),
+            rationale: if is_pickle {
+                format!("Call to `{callee}` executes arbitrary `__reduce__` payloads.")
+            } else {
+                "`yaml.load` invoked without `Loader=yaml.SafeLoader`.".to_string()
+            },
+            remediation: if is_pickle {
+                "Replace pickle with JSON, MessagePack, or schema-validated binary frames.".to_string()
+            } else {
+                "Use `yaml.safe_load(...)` or pass `Loader=yaml.SafeLoader`.".to_string()
+            },
+            call_chain: vec![format!("{callee} ({rel_path}:{line})")],
+            sink_category: Some(SinkCategory::DynamicEscape),
+        });
+    }
+
+    // 3. Dynamic code execution (`eval`, `exec`, `new Function`, `vm.runInNewContext`)
+    if matches!(
+        callee,
+        "eval"
+            | "builtins.eval"
+            | "exec"
+            | "builtins.exec"
+            | "new Function"
+            | "Function"
+            | "vm.runInNewContext"
+            | "vm.runInThisContext"
+    ) && !is_first_arg_literal
+    {
+        let (matched_code, snippet) = extract_snippet(source, line);
+        findings.push(Finding {
+            rule_id: "DYNAMIC_CODE_EXEC".to_string(),
+            title: format!("Dynamic code execution escape hatch `{callee}`"),
+            severity: Severity::Critical,
+            domain: DomainPack::WebAuthSupabase,
+            file: rel_path.to_string(),
+            line,
+            matched_code,
+            snippet,
+            attack_vector: format!(
+                "Evaluating dynamic strings with `{callee}` bypasses static guarantees and enables arbitrary code execution in the host process."
+            ),
+            rationale: format!("Non-literal expression passed to `{callee}`."),
+            remediation: "Replace dynamic evaluation with a declarative lookup table, safe expression parser (`ast.literal_eval`), or verified state machine.".to_string(),
+            call_chain: vec![format!("{callee} ({rel_path}:{line})")],
+            sink_category: Some(SinkCategory::DynamicEscape),
+        });
+    }
+
+    // 4. Raw SQL string interpolation
+    let is_sql_exec = clow.ends_with(".execute")
+        || clow.ends_with(".executemany")
+        || clow.ends_with("$queryrawunsafe")
+        || clow.ends_with("$executerawunsafe")
+        || clow.ends_with(".raw")
+        || clow == "db.exec"
+        || clow == "db.query"
+        || clow == "tx.exec"
+        || clow == "tx.query"
+        || clow == "pool.query"
+        || clow == "client.query"
+        || clow == "conn.execute";
+
+    if is_sql_exec && !is_client_component && has_dynamic_sql_interpolation(args_node, args_text, lang)
+    {
+        let (matched_code, snippet) = extract_snippet(source, line);
+        findings.push(Finding {
+            rule_id: "RAW_SQL_INTERPOLATION".to_string(),
+            title: format!("Raw interpolated SQL string passed to `{callee}`"),
+            severity: Severity::Critical,
+            domain: DomainPack::WebAuthSupabase,
+            file: rel_path.to_string(),
+            line,
+            matched_code,
+            snippet,
+            attack_vector: "Interpolating variables directly into a SQL statement allows SQL injection to read/modify arbitrary tenant rows or drop tables.".to_string(),
+            rationale: format!("SQL statement passed to `{callee}` uses dynamic string interpolation/concatenation instead of bind parameters."),
+            remediation: "Use parameterized prepared statements (`$1`, `?`, `:param`, or Prisma `$queryRaw` tagged templates) for all dynamic values.".to_string(),
+            call_chain: vec![format!("{callee} ({rel_path}:{line})")],
+            sink_category: Some(SinkCategory::DbMutation),
+        });
+    }
+}
+
+fn has_dynamic_sql_interpolation(args_node: Option<Node<'_>>, args_text: &str, lang: Language) -> bool {
+    let up = args_text.to_ascii_uppercase();
+    let has_sql_verb = up.contains("SELECT ")
+        || up.contains("INSERT INTO ")
+        || up.contains("UPDATE ")
+        || up.contains("DELETE FROM ")
+        || up.contains("DROP TABLE ");
+    if !has_sql_verb {
+        return false;
+    }
+
+    // Check specifically for string interpolation/concatenation patterns
+    let dynamic_str = match lang {
+        Language::Python => {
+            args_text.contains("f\"")
+                || args_text.contains("f'")
+                || args_text.contains(".format(")
+                || args_text.contains("\" % ")
+                || args_text.contains("' % ")
+                || args_text.contains("\" + ")
+                || args_text.contains("' + ")
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            (args_text.contains('`') && args_text.contains("${"))
+                || args_text.contains("\" + ")
+                || args_text.contains("' + ")
+        }
+        Language::Rust => args_text.contains("format!("),
+        Language::Go => args_text.contains("fmt.Sprintf(") || args_text.contains("\" + "),
+        _ => false,
+    };
+
+    if !dynamic_str {
+        return false;
+    }
+    // Exclude Prisma tagged template `$queryRaw` (safe), keep `$queryRawUnsafe`!
+    if let Some(anode) = args_node {
+        if anode.kind() == "template_string" {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_silent_catch_line(try_node: Node<'_>, bytes: &[u8], lang: Language) -> Option<usize> {
+    let mut cursor = try_node.walk();
+    for child in try_node.children(&mut cursor) {
+        let k = child.kind();
+        if lang == Language::Python && k == "except_clause" {
+            // Find the block child of except_clause
+            let mut c2 = child.walk();
+            for sub in child.children(&mut c2) {
+                if sub.kind() == "block" {
+                    let body = sub
+                        .utf8_text(bytes)
+                        .unwrap_or("")
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .collect::<Vec<_>>();
+                    if body.is_empty()
+                        || (body.len() == 1 && matches!(body[0], "pass" | "..." | "continue"))
+                    {
+                        return Some(child.start_position().row + 1);
+                    }
+                }
+            }
+        } else if matches!(
+            lang,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) && k == "catch_clause"
+        {
+            if let Some(body_node) = child.child_by_field_name("body") {
+                let inner = node_text(body_node, bytes)
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_end_matches('}')
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                    .collect::<Vec<_>>();
+                if inner.is_empty() {
+                    return Some(child.start_position().row + 1);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_noop_js_catch(args_text: &str) -> bool {
+    let compact: String = args_text.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "(()=>{})"
+        || compact == "((e)=>{})"
+        || compact == "((err)=>{})"
+        || compact == "((_)=>{})"
+        || compact == "(e=>{})"
+        || compact == "(err=>{})"
+        || compact == "(_=>{})"
+        || compact == "(()=>null)"
+        || compact == "(()=>undefined)"
+}
+
+fn check_missing_http_timeouts(
+    calls: &[CallSite],
+    fn_body: &str,
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    findings: &mut Vec<Finding>,
+) {
+    let has_fn_abort = fn_body.contains("AbortController") || fn_body.contains("AbortSignal.timeout");
+
+    for call in calls {
+        let clow = call.callee.to_ascii_lowercase();
+        let is_outbound_http = match lang {
+            Language::Python => matches!(
+                clow.as_str(),
+                "requests.get"
+                    | "requests.post"
+                    | "requests.put"
+                    | "requests.delete"
+                    | "requests.patch"
+                    | "requests.request"
+                    | "httpx.get"
+                    | "httpx.post"
+                    | "httpx.put"
+                    | "httpx.delete"
+                    | "httpx.patch"
+                    | "urllib.request.urlopen"
+            ),
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                let is_axios = matches!(
+                    clow.as_str(),
+                    "axios.get" | "axios.post" | "axios.put" | "axios.delete" | "axios.patch"
+                );
+                let is_server_fetch = clow == "fetch"
+                    && !call.args_text.contains("\"/")
+                    && !call.args_text.contains("'/")
+                    && !call.args_text.contains("`/");
+                is_axios || is_server_fetch
+            }
+            Language::Go => matches!(
+                call.callee.as_str(),
+                "http.Get" | "http.Post" | "http.PostForm" | "http.Head"
+            ),
+            Language::Rust => clow == "reqwest::get",
+            _ => false,
+        };
+
+        if !is_outbound_http {
+            continue;
+        }
+
+        let has_timeout = call.args_text.contains("timeout")
+            || call.args_text.contains("signal")
+            || (clow == "fetch" && has_fn_abort);
+
+        if !has_timeout {
+            let (matched_code, snippet) = extract_snippet(source, call.line);
+            findings.push(Finding {
+                rule_id: "MISSING_HTTP_TIMEOUT".to_string(),
+                title: format!("Outbound HTTP call `{}` has no timeout", call.callee),
+                severity: Severity::Medium,
+                domain: DomainPack::WebAuthSupabase,
+                file: rel_path.to_string(),
+                line: call.line,
+                matched_code,
+                snippet,
+                attack_vector: format!(
+                    "A hung or slow upstream endpoint causes `{}` to block worker threads/connections indefinitely, exhausting server capacity (slowloris/cascading outage).",
+                    call.callee
+                ),
+                rationale: format!(
+                    "Server-side HTTP request `{}` does not specify `timeout` or an `AbortSignal`.",
+                    call.callee
+                ),
+                remediation: "Set an explicit bounded timeout (e.g. `timeout=10`, `AbortSignal.timeout(10_000)`, or `http.Client{Timeout: 10 * time.Second}`).".to_string(),
+                call_chain: vec![format!("{} ({rel_path}:{})", call.callee, call.line)],
+                sink_category: None,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_toctou_race(
+    fn_node: Node<'_>,
+    fn_name: &str,
+    body_text: &str,
+    calls: &[CallSite],
+    has_tx_lock: bool,
+    has_forge_wrapper: bool,
+    source: &str,
+    rel_path: &str,
+    findings: &mut Vec<Finding>,
+) {
+    if has_tx_lock || has_forge_wrapper {
+        return;
+    }
+    let lower = body_text.to_ascii_lowercase();
+
+    // Must involve a scarce-resource read pattern AND a conditional branch (`if`)
+    let resource_read_tokens = [
+        "get_balance",
+        "getbalance",
+        "get_stock",
+        "getstock",
+        "get_inventory",
+        "get_credits",
+        "get_quota",
+        "available_balance",
+        "account.balance",
+        "user.balance",
+        "wallet.balance",
+        "product.stock",
+        "item.stock",
+        "item.quantity",
+        "available_seats",
+    ];
+    let has_resource_read = resource_read_tokens.iter().any(|t| lower.contains(t));
+    if !has_resource_read {
+        return;
+    }
+
+    // Confirm an AST `if_statement` exists in the function
+    if !has_ast_kind(fn_node, "if_statement") {
+        return;
+    }
+
+    // Confirm a state-mutating sink or write call exists in the same function
+    let write_call = calls.iter().find(|c| {
+        let cl = c.callee.to_ascii_lowercase();
+        c.sink_match.as_ref().is_some_and(|s| {
+            matches!(s.category, SinkCategory::Payment | SinkCategory::DbMutation)
+        }) || cl.contains("set_balance")
+            || cl.contains("setbalance")
+            || cl.contains("update_balance")
+            || cl.contains("update_stock")
+            || cl.contains("updatestock")
+            || cl.contains("deduct")
+            || cl.contains("debit")
+    });
+
+    let Some(wcall) = write_call else {
+        return;
+    };
+
+    // Guard against atomic conditional SQL (`WHERE balance >= ...`)
+    if lower.contains("where ") && (lower.contains("balance >=") || lower.contains("stock >=")) {
+        return;
+    }
+
+    let (matched_code, snippet) = extract_snippet(source, wcall.line);
+    findings.push(Finding {
+        rule_id: "TOCTOU_RACE".to_string(),
+        title: format!(
+            "TOCTOU read-modify-write race before `{}` in `{fn_name}`",
+            wcall.callee
+        ),
+        severity: Severity::Critical,
+        domain: DomainPack::CommerceLedger,
+        file: rel_path.to_string(),
+        line: wcall.line,
+        matched_code,
+        snippet,
+        attack_vector: "Two concurrent requests both pass the balance/stock check before either write commits, allowing double-spend, negative inventory, or overdraft.".to_string(),
+        rationale: format!(
+            "Function `{fn_name}` reads balance/stock, branches conditionally, and mutates state via `{}` without `SELECT FOR UPDATE`, `$transaction`, `atomic()`, or a Forge hold.",
+            wcall.callee
+        ),
+        remediation: "Acquire an atomic row lock (`SELECT ... FOR UPDATE`), execute a conditional atomic `UPDATE ... WHERE balance >= $amount`, or reserve capacity through a Forge `OpHold` cell.".to_string(),
+        call_chain: vec![format!("{fn_name} -> {} ({rel_path}:{})", wcall.callee, wcall.line)],
+        sink_category: Some(SinkCategory::DbMutation),
+    });
+}
+
+fn check_float_money_dosage(
+    fn_node: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    findings: &mut Vec<Finding>,
+) {
+    let mut flagged_lines: HashSet<usize> = HashSet::new();
+    walk_float_ops(fn_node, bytes, source, rel_path, lang, &mut flagged_lines, findings);
+}
+
+fn walk_float_ops(
+    node: Node<'_>,
+    bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    lang: Language,
+    flagged_lines: &mut HashSet<usize>,
+    findings: &mut Vec<Finding>,
+) {
+    let kind = node.kind();
+    let line = node.start_position().row + 1;
+
+    if !flagged_lines.contains(&line) {
+        let is_arith = kind == "binary_operator" || kind == "binary_expression";
+        let is_float_cast = (lang == Language::Python && kind == "call" && node_text(node, bytes).starts_with("float("))
+            || (matches!(lang, Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx)
+                && kind == "call_expression"
+                && node_text(node, bytes).starts_with("parseFloat("))
+            || (lang == Language::Rust
+                && kind == "type_cast_expression"
+                && (node_text(node, bytes).ends_with("as f64")
+                    || node_text(node, bytes).ends_with("as f32")));
+
+        if is_arith || is_float_cast {
+            let expr = node_text(node, bytes);
+            let line_text = source.lines().nth(line.saturating_sub(1)).unwrap_or("");
+            if is_risky_float_money_expr(expr, line_text, lang, is_float_cast) {
+                flagged_lines.insert(line);
+                let is_dosage = contains_dosage_ident(&expr.to_ascii_lowercase());
+                let (matched_code, snippet) = extract_snippet(source, line);
+                findings.push(Finding {
+                    rule_id: "FLOAT_MONEY_DOSAGE".to_string(),
+                    title: if is_dosage {
+                        "Floating-point arithmetic on medical/physical dosage value".to_string()
+                    } else {
+                        "Floating-point arithmetic on monetary value".to_string()
+                    },
+                    severity: if is_dosage {
+                        Severity::Critical
+                    } else {
+                        Severity::High
+                    },
+                    domain: if is_dosage {
+                        DomainPack::CyberPhysicalHardware
+                    } else {
+                        DomainPack::CommerceLedger
+                    },
+                    file: rel_path.to_string(),
+                    line,
+                    matched_code,
+                    snippet,
+                    attack_vector: if is_dosage {
+                        "IEEE-754 binary floating-point rounding drift in dosage/infusion calculations can cause cumulative under- or over-dosing.".to_string()
+                    } else {
+                        "IEEE-754 binary floating-point arithmetic (`0.1 + 0.2 != 0.3`) causes penny/cent drift, failed conservation checks, and fee/refund rounding exploits.".to_string()
+                    },
+                    rationale: format!(
+                        "Floating-point operation `{}` operates on a money or dosage variable without fixed-point integer cents or Decimal arithmetic.",
+                        expr.trim()
+                    ),
+                    remediation: "Represent money in integer minor units (cents/u64) or `Decimal`/`BigInt`, and dosages in integer micrograms/microliters.".to_string(),
+                    call_chain: Vec::new(),
+                    sink_category: None,
+                });
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_float_ops(child, bytes, source, rel_path, lang, flagged_lines, findings);
+    }
+}
+
+fn is_risky_float_money_expr(expr: &str, line_text: &str, lang: Language, is_float_cast: bool) -> bool {
+    if expr.len() > 140 {
+        return false;
+    }
+    let low = expr.to_ascii_lowercase();
+    let line_low = line_text.to_ascii_lowercase();
+
+    // Exclude safe fixed-point / display-only formatting / CSS / UI strings
+    if line_low.contains("decimal(")
+        || line_low.contains("bigint(")
+        || line_low.contains("dinero(")
+        || line_low.contains("numberformat")
+        || line_low.contains("tolocalestring")
+        || line_low.contains("tofixed(")
+        || line_low.contains("formatcurrency")
+        || line_low.contains("formatprice")
+        || line_low.contains("console.log")
+        || line_low.contains("print(")
+        || line_low.contains("logger.")
+        || line_low.contains("math.round(")
+        || line_low.contains("math.floor(")
+        || line_low.contains("math.trunc(")
+        || line_low.contains("classname")
+        || line_low.contains("px")
+        || line_low.contains("cents")
+    {
+        return false;
+    }
+
+    let has_money = contains_money_ident(&low) || contains_money_ident(&line_low);
+    let has_dosage = contains_dosage_ident(&low) || contains_dosage_ident(&line_low);
+    if !has_money && !has_dosage {
+        return false;
+    }
+
+    if is_float_cast {
+        return true;
+    }
+
+    // Must be actual arithmetic (*, /, +, -) — exclude string concat and boolean comparisons
+    let has_arith_op = expr.contains(" * ")
+        || expr.contains(" / ")
+        || expr.contains(" + ")
+        || expr.contains(" - ");
+    if !has_arith_op || expr.contains('"') || expr.contains('\'') || expr.contains('`') {
+        return false;
+    }
+
+    // In Python/Rust/Go, only flag arithmetic if a float literal (`0.`, `1.`, `.0`, `/ 100`) is clearly present
+    // In JS/TS, every `number` is IEEE-754 float64, so `* 0.`, `/ 100`, or decimal fee/tax math is genuine float drift
+    expr.contains("0.")
+        || expr.contains("1.")
+        || expr.contains(".0")
+        || expr.contains("/ 100")
+        || expr.contains("/100")
+        || (matches!(lang, Language::TypeScript | Language::JavaScript)
+            && (expr.contains(" * ") || expr.contains(" / ")))
+}
+
+fn contains_money_ident(lower: &str) -> bool {
+    let tokens = [
+        "price",
+        "amount",
+        "unit_amount",
+        "subtotal",
+        "balance",
+        "fee",
+        "refund_amount",
+        "payout_amount",
+        "fee_amount",
+        "tax_amount",
+        "total_amount",
+        "net_amount",
+        "gross_amount",
+        "charge_amount",
+    ];
+    tokens.iter().any(|t| has_ident_word(lower, t))
+}
+
+fn contains_dosage_ident(lower: &str) -> bool {
+    let tokens = [
+        "dose",
+        "dosage",
+        "dose_mg",
+        "dose_ul",
+        "bolus_ml",
+        "infusion_rate",
+        "mg_per_kg",
+        "ml_per_hr",
+    ];
+    tokens.iter().any(|t| has_ident_word(lower, t))
+}
+
+fn has_ident_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || (!hb[abs - 1].is_ascii_alphanumeric() && hb[abs - 1] != b'_');
+        let right = abs + wb.len();
+        let right_ok = right == hb.len() || (!hb[right].is_ascii_alphanumeric() && hb[right] != b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn check_cors_wildcard_credentials(
+    _root: Node<'_>,
+    _bytes: &[u8],
+    source: &str,
+    rel_path: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let lines: Vec<&str> = source.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let low = line.to_ascii_lowercase();
+        let has_wildcard_origin = (low.contains("allow_origins")
+            || low.contains("access-control-allow-origin")
+            || low.contains("origin:"))
+            && (low.contains("\"*\"") || low.contains("'*'"));
+        if !has_wildcard_origin {
+            continue;
+        }
+        // Check a 12-line window around this line for credentials: true
+        let start = idx.saturating_sub(6);
+        let end = (idx + 7).min(lines.len());
+        let window = lines[start..end].join("\n").to_ascii_lowercase();
+        if window.contains("allow_credentials=true")
+            || window.contains("allow_credentials: true")
+            || window.contains("credentials: true")
+            || window.contains("credentials:true")
+            || window.contains("access-control-allow-credentials")
+        {
+            let line_no = idx + 1;
+            let (matched_code, snippet) = extract_snippet(source, line_no);
+            findings.push(Finding {
+                rule_id: "CORS_WILDCARD_CREDENTIALS".to_string(),
+                title: "Wildcard CORS origin `*` paired with credentials enabled".to_string(),
+                severity: Severity::High,
+                domain: DomainPack::WebAuthSupabase,
+                file: rel_path.to_string(),
+                line: line_no,
+                matched_code,
+                snippet,
+                attack_vector: "Allowing wildcard origins alongside credentials permits cross-origin malicious sites to make authenticated requests or reflects arbitrary origins when middleware echoes Origin.".to_string(),
+                rationale: "CORS configuration specifies wildcard `*` origin together with `credentials: true` / `allow_credentials=True`.".to_string(),
+                remediation: "Replace `*` with an explicit allowlist of trusted production origins.".to_string(),
+                call_chain: Vec::new(),
+                sink_category: None,
+            });
+            break;
+        }
+    }
+}
+
+fn detect_numeric_clamp(body_text: &str) -> bool {
+    body_text.contains("min(")
+        || body_text.contains("max(")
+        || body_text.contains("Math.min")
+        || body_text.contains("Math.max")
+        || body_text.contains(".clamp(")
+        || body_text.contains("Field(")
+        || body_text.contains("ge=")
+        || body_text.contains("le=")
+        || body_text.contains(".max(")
+        || body_text.contains(".lte(")
+        || body_text.contains("validatePath")
+        || body_text.contains("validate_path")
+        || body_text.contains("validate_repo_path")
+        || body_text.contains("refuse_unlisted_destination")
+        || body_text.contains("allowedDirectories")
+        || body_text.contains(" > ")
+        || body_text.contains(" < ")
+        || body_text.contains(" >= ")
+        || body_text.contains(" <= ")
+}
+
+fn detect_external_untrusted_input(body_text: &str, params: &[ParamInfo]) -> bool {
+    let low = body_text.to_ascii_lowercase();
+    let untrusted_sources = [
+        "request.json",
+        "request.body",
+        "req.body",
+        "req.query",
+        "requests.get(",
+        "httpx.get(",
+        "fetch(",
+        "scrape",
+        "webpage",
+        "email_body",
+        "issue_body",
+        "pr_body",
+        "webhook",
+        "untrusted",
+        "user_message",
+        "user_prompt",
+    ];
+    if untrusted_sources.iter().any(|s| low.contains(s)) {
+        return true;
+    }
+    params.iter().any(|p| {
+        let pn = p.name.to_ascii_lowercase();
+        pn.contains("html")
+            || pn.contains("email")
+            || pn.contains("webpage")
+            || pn.contains("document")
+            || pn.contains("webhook")
+            || pn.contains("user_input")
+            || pn.contains("untrusted")
+    })
+}
+
+fn has_ast_kind(node: Node<'_>, target: &str) -> bool {
+    if node.kind() == target {
+        return true;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if has_ast_kind(child, target) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn contains_any_symbol(haystack: &str, symbols: &[String]) -> bool {
+    symbols.iter().any(|sym| haystack.contains(sym.as_str()))
+}

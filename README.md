@@ -1,37 +1,56 @@
 # `forge-scan`
 
-100% local-first polyglot sink-first scanner, targeted boundary/race fuzzer, and zero-overhead native agent hooks (Claude Code, Cursor, Codex, `pre-commit`).
+Open-source (`Apache-2.0`), 100% local-first polyglot sink-first codebase scanner, live barrier-synchronized race/boundary fuzzer, and zero-overhead native agent hooks (Claude Code, Cursor, Codex, `pre-commit`).
 
-Zero background daemons. Zero network calls during scanning.
+- **Zero network calls during scanning** (all parsing is local via Rust + `tree-sitter`).
+- **Zero background daemons or MCP bloat** (pure CLI + native hooks).
+- **Fully auditable Rust source** with GitHub SLSA Build Provenance Attestations on every release binary.
 
-## Quick Install
+## Install
+
+### Option 1 — Build directly from source (recommended for auditors)
+
+```sh
+cargo install --locked --git https://github.com/mack-s-org/forge-scan
+```
+
+### Option 2 — Prebuilt binary (SHA-256 + GitHub SLSA Provenance)
 
 ```sh
 curl -fsSL https://github.com/mack-s-org/forge-scan/releases/latest/download/install.sh | sh && ~/.local/bin/forge-scan scan .
 ```
 
-The installer detects `darwin-arm64`, `darwin-x86_64`, `linux-arm64`, or `linux-x86_64`, verifies the tarball against `SHA256SUMS` before extraction, and installs `forge-scan` to `~/.local/bin/forge-scan` plus native agent plugins to `~/.local/share/forge-scan/plugins`.
+Verify the installed binary's cryptographic Sigstore/SLSA provenance directly against this repository's public GitHub Actions build:
+
+```sh
+gh attestation verify ~/.local/bin/forge-scan -R mack-s-org/forge-scan
+```
 
 ## Usage
 
 ```sh
-# Fast polyglot sink scan (Python, TypeScript/JS, Rust, Go, SQL)
-~/.local/bin/forge-scan scan .
+# Polyglot sink-first scan (Python, TypeScript/JS, Rust, Go, SQL, Docker/.env)
+forge-scan scan .
+forge-scan scan . --diff --strict
+forge-scan scan . --json
 
-# Live barrier-synchronized race & boundary fuzzing against a local server
-~/.local/bin/forge-scan fuzz . --workers 20 --url http://127.0.0.1:8000/withdraw
+# Real-execution boundary & 20-worker barrier race fuzzing (loopback only)
+forge-scan fuzz . --workers 20 --url http://127.0.0.1:8000/withdraw
 
-# Draft starter forge.yaml rules for discovered critical sinks
-~/.local/bin/forge-scan init .
+# Stateful conformance fuzzing against a forge.yaml spec
+forge-scan fuzz . --spec forge.yaml --url http://127.0.0.1:8000 --steps 20 --workers 20
+
+# Draft a starter forge.yaml from discovered critical sinks
+forge-scan init .
 ```
 
-## Native Agent Hooks (Zero MCP Overhead)
+## Native Agent Hooks
 
 ```sh
-# Claude Code (plugin + SKILL.md + PostToolUse diff gate)
+# Claude Code (native plugin + SKILL.md + PostToolUse diff gate)
 claude --plugin-dir ~/.local/share/forge-scan/plugins/claude-code
 
-# Cursor (.cursor/rules/forge.mdc)
+# Cursor (auto-applied .cursor/rules/forge.mdc)
 mkdir -p .cursor/rules && cp ~/.local/share/forge-scan/plugins/cursor/.cursor/rules/forge.mdc .cursor/rules/forge.mdc
 
 # Codex CLI
@@ -41,13 +60,22 @@ cp ~/.local/share/forge-scan/plugins/codex/AGENTS.md ./AGENTS.forge-scan.md && m
 cp ~/.local/share/forge-scan/plugins/hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 ```
 
+## Codebase Layout
+
+- [src/ast_extract.rs](src/ast_extract.rs) — `tree-sitter` polyglot call-site, guard, and AI/MCP tool extraction (Python, TS/JS, Rust, Go).
+- [src/sql_config.rs](src/sql_config.rs) — SQL schema, `.env*`, and `Dockerfile`/`docker-compose` auditing.
+- [src/graph.rs](src/graph.rs) — Deterministic sink-first reverse call graph and blast-radius tracing.
+- [src/fuzz.rs](src/fuzz.rs) — Isolated real-execution boundary (`-1`, `0`, `NaN`, `2^64`) and barrier-synchronized race fuzzer (strictly refuses non-loopback targets).
+- [sinks.toml](sinks.toml) — Declarative sink packs (`Commerce/Ledger`, `AI/MCP Agent`, `Web/Auth/Supabase`, `Cyber-Physical/Hardware`).
+- [plugins/](plugins/) — Native Claude Code, Cursor, Codex, and `pre-commit` configurations.
+- [dist/install.sh](dist/install.sh) — POSIX `sh` installer (`set -eu`, SHA-256 verification before extraction).
+
 ## Uninstall
 
 ```sh
 rm -rf ~/.local/bin/forge-scan ~/.local/share/forge-scan
 ```
 
----
+## License
 
-**Scanner CLI:** Free binary distribution.
-**Proof Engine:** By invitation.
+Licensed under the [Apache License, Version 2.0](LICENSE).
