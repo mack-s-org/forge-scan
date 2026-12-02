@@ -53,6 +53,9 @@ pub fn build_and_analyze_graph(
         }
     }
 
+    // Resolve direct relative imports per file so cross-file links stay exact in large monorepos
+    let imported_files = build_imported_files_map(analyses);
+
     // Build forward and reverse edges
     let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut rev: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
@@ -71,7 +74,7 @@ pub fn build_and_analyze_graph(
                 && !call.callee.starts_with("this.");
             if is_method_on_other_receiver {
                 // Allow high-specificity domain method dispatch (`companion.turn`, `deps.log.append`, `claims.assert`)
-                // strictly within the same package when the method name is non-stdlib and <= 2 defs exist.
+                // prioritizing direct imports and same-package/same-monorepo-root definitions BEFORE checking cardinality.
                 let is_generic_stdlib = tail.len() < 4
                     || matches!(
                         tail,
@@ -89,24 +92,18 @@ pub fn build_and_analyze_graph(
                     continue;
                 }
                 if let Some(cands) = by_short_name.get(tail) {
-                    if cands.len() <= 2 {
-                        let src_lang = lang_family(analyses[nref.file_idx].lang);
-                        let src_pkg = monorepo_package(&nref.file_path);
-                        for &dst_id in cands {
-                            let dst_lang = lang_family(analyses[nodes[dst_id].file_idx].lang);
-                            let dst_pkg = monorepo_package(&nodes[dst_id].file_path);
-                            let same_pkg = match (src_pkg, dst_pkg) {
-                                (Some(a), Some(b)) => a == b,
-                                _ => true,
-                            };
-                            if dst_id != src_id
-                                && src_lang == dst_lang
-                                && same_pkg
-                                && linked.insert(dst_id)
-                            {
-                                fwd[src_id].push(dst_id);
-                                rev[dst_id].push(src_id);
-                            }
+                    let resolved = resolve_scoped_candidates(
+                        src_id,
+                        cands,
+                        &nodes,
+                        analyses,
+                        &imported_files,
+                        2,
+                    );
+                    for dst_id in resolved {
+                        if linked.insert(dst_id) {
+                            fwd[src_id].push(dst_id);
+                            rev[dst_id].push(src_id);
                         }
                     }
                 }
@@ -122,24 +119,21 @@ pub fn build_and_analyze_graph(
                 continue;
             }
 
-            // Cross-file resolution only if symbol name is reasonably specific (<= 3 definitions repo-wide),
-            // strictly within the same language family AND same monorepo package (`src/<pkg>/`, `packages/<pkg>/`, `apps/<pkg>/`).
+            // Cross-file resolution: prioritize direct imports and same-package/monorepo-root candidates
+            // BEFORE applying the <= 3 cardinality cap so sibling evals/packages never drown out production edges.
             if let Some(cands) = by_short_name.get(tail) {
-                if cands.len() <= 3 {
-                    let src_lang = lang_family(analyses[nref.file_idx].lang);
-                    let src_pkg = monorepo_package(&nref.file_path);
-                    for &dst_id in cands {
-                        let dst_lang = lang_family(analyses[nodes[dst_id].file_idx].lang);
-                        let dst_pkg = monorepo_package(&nodes[dst_id].file_path);
-                        let same_pkg = match (src_pkg, dst_pkg) {
-                            (Some(a), Some(b)) => a == b,
-                            _ => true,
-                        };
-                        if dst_id != src_id && src_lang == dst_lang && same_pkg && linked.insert(dst_id)
-                        {
-                            fwd[src_id].push(dst_id);
-                            rev[dst_id].push(src_id);
-                        }
+                let resolved = resolve_scoped_candidates(
+                    src_id,
+                    cands,
+                    &nodes,
+                    analyses,
+                    &imported_files,
+                    3,
+                );
+                for dst_id in resolved {
+                    if linked.insert(dst_id) {
+                        fwd[src_id].push(dst_id);
+                        rev[dst_id].push(src_id);
                     }
                 }
             }
@@ -1080,6 +1074,176 @@ fn monorepo_package(rel_path: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn top_level_dir(rel_path: &str) -> Option<&str> {
+    let (first, _rest) = rel_path.split_once('/')?;
+    if !first.is_empty() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn is_eval_path(rel_path: &str) -> bool {
+    let low = rel_path.to_ascii_lowercase();
+    low.starts_with("evals/")
+        || low.contains("/evals/")
+        || low.starts_with("benchmarks/")
+        || low.contains("/benchmarks/")
+        || low.starts_with("training/")
+        || low.contains("/training/")
+}
+
+fn build_imported_files_map(analyses: &[FileAnalysis]) -> Vec<HashSet<usize>> {
+    let mut path_to_idx: HashMap<&str, usize> = HashMap::with_capacity(analyses.len());
+    for (idx, fa) in analyses.iter().enumerate() {
+        path_to_idx.insert(fa.rel_path.as_str(), idx);
+    }
+
+    let mut out = vec![HashSet::new(); analyses.len()];
+    for (src_idx, fa) in analyses.iter().enumerate() {
+        let base_dir = fa
+            .rel_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("");
+        for imp in &fa.imports {
+            for spec in extract_relative_import_specs(imp) {
+                let norm = normalize_rel_import(base_dir, &spec);
+                let exts = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", "/index.ts", "/index.js"];
+                for ext in exts {
+                    let candidate = format!("{norm}{ext}");
+                    if let Some(&dst_idx) = path_to_idx.get(candidate.as_str()) {
+                        if dst_idx != src_idx {
+                            out[src_idx].insert(dst_idx);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_relative_import_specs(import_stmt: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    let bytes = import_stmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != quote {
+                j += 1;
+            }
+            if j < bytes.len() {
+                let inner = &import_stmt[start..j];
+                if inner.starts_with("./") || inner.starts_with("../") {
+                    specs.push(inner.to_string());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    specs
+}
+
+fn normalize_rel_import(base_dir: &str, rel_spec: &str) -> String {
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|p| !p.is_empty()).collect()
+    };
+    for seg in rel_spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn resolve_scoped_candidates(
+    src_id: usize,
+    cands: &[usize],
+    nodes: &[FnNodeRef],
+    analyses: &[FileAnalysis],
+    imported_files: &[HashSet<usize>],
+    max_unimported: usize,
+) -> Vec<usize> {
+    let src_ref = &nodes[src_id];
+    let src_file_idx = src_ref.file_idx;
+    let src_lang = lang_family(analyses[src_file_idx].lang);
+    let src_pkg = monorepo_package(&src_ref.file_path);
+    let src_top = top_level_dir(&src_ref.file_path);
+    let src_is_eval = is_eval_path(&src_ref.file_path);
+
+    // 1. Direct relative import matches ALWAYS win (immune to duplicate names in other packages/evals)
+    let direct: Vec<usize> = cands
+        .iter()
+        .copied()
+        .filter(|&dst_id| {
+            dst_id != src_id
+                && lang_family(analyses[nodes[dst_id].file_idx].lang) == src_lang
+                && imported_files[src_file_idx].contains(&nodes[dst_id].file_idx)
+        })
+        .collect();
+    if !direct.is_empty() {
+        return direct;
+    }
+
+    // 2. Scope by language family, monorepo package, and prod-vs-eval isolation BEFORE cardinality cap
+    let scoped: Vec<usize> = cands
+        .iter()
+        .copied()
+        .filter(|&dst_id| {
+            if dst_id == src_id {
+                return false;
+            }
+            let dst_ref = &nodes[dst_id];
+            if lang_family(analyses[dst_ref.file_idx].lang) != src_lang {
+                return false;
+            }
+            if !src_is_eval && is_eval_path(&dst_ref.file_path) {
+                return false;
+            }
+            match (src_pkg, monorepo_package(&dst_ref.file_path)) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+        })
+        .collect();
+
+    // 3. In multi-directory monorepos, prefer same top-level directory (`chronicle/...`) when present
+    let narrowed: Vec<usize> = if let Some(st) = src_top {
+        let same_top: Vec<usize> = scoped
+            .iter()
+            .copied()
+            .filter(|&dst_id| top_level_dir(&nodes[dst_id].file_path) == Some(st))
+            .collect();
+        if !same_top.is_empty() {
+            same_top
+        } else {
+            scoped
+        }
+    } else {
+        scoped
+    };
+
+    if narrowed.len() <= max_unimported {
+        narrowed
+    } else {
+        Vec::new()
+    }
 }
 
 fn lang_family(lang: crate::model::Language) -> u8 {

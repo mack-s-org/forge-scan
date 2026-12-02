@@ -600,7 +600,13 @@ fn find_matching_chain_for_sink<'a>(sink: &SinkRecord, findings: &'a [Finding]) 
     let target_suffix = format!("({}:{})", sink.file, sink.line);
     findings
         .iter()
-        .find(|f| f.call_chain.last().is_some_and(|last| last.ends_with(&target_suffix)))
+        .filter(|f| {
+            f.call_chain.len() >= 2
+                && f.call_chain
+                    .last()
+                    .is_some_and(|last| last.ends_with(&target_suffix))
+        })
+        .max_by_key(|f| f.call_chain.len())
 }
 
 fn enrich_guards_from_findings(
@@ -726,8 +732,12 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
         .filter(|s| !s.reachable_entrypoints.is_empty())
         .collect();
     reachable_sinks.sort_by(|a, b| {
+        let a_is_migrate = a.function_name.eq_ignore_ascii_case("migrate");
+        let b_is_migrate = b.function_name.eq_ignore_ascii_case("migrate");
         a.verified_by_forge
             .cmp(&b.verified_by_forge)
+            .then_with(|| a_is_migrate.cmp(&b_is_migrate))
+            .then_with(|| b.reachable_entrypoints.len().cmp(&a.reachable_entrypoints.len()))
             .then_with(|| SinkSubKind::classify(a).cmp(&SinkSubKind::classify(b)))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
@@ -764,6 +774,15 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
             .find_map(|ep| extract_route_from_entrypoint_label(ep));
 
         let mut comments = Vec::new();
+        // Prefer production (non-sandbox) entrypoints first when summarizing reachable entrypoints
+        let mut sorted_eps = sink.reachable_entrypoints.clone();
+        sorted_eps.sort_by_key(|ep| {
+            let low = ep.to_ascii_lowercase();
+            (
+                low.contains("sandbox/") || low.contains("evals/"),
+                ep.clone(),
+            )
+        });
         if let Some(mf) = matching_finding {
             let lb = if mf.loopback_only {
                 " [loopback-only listener]"
@@ -774,10 +793,29 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
                 "Entrypoint -> Sink: {}{lb}",
                 mf.call_chain.join(" -> ")
             ));
-        } else if let Some(ep) = sink.reachable_entrypoints.first() {
+            let extra_eps: Vec<&str> = sorted_eps
+                .iter()
+                .map(String::as_str)
+                .filter(|ep| {
+                    !mf.call_chain
+                        .first()
+                        .is_some_and(|first| ep.contains(first.split(' ').next().unwrap_or("")))
+                })
+                .take(3)
+                .collect();
+            if !extra_eps.is_empty() {
+                comments.push(format!(
+                    "Also reachable from: {}",
+                    extra_eps.join(", ")
+                ));
+            }
+        } else if !sorted_eps.is_empty() {
             comments.push(format!(
-                "Entrypoint -> Sink: {ep} -> {} ({}:{})",
-                sink.callee, sink.file, sink.line
+                "Entrypoint -> Sink: {} -> {} ({}:{})",
+                sorted_eps.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+                sink.callee,
+                sink.file,
+                sink.line
             ));
         }
         comments.push(format!(

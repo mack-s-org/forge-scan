@@ -150,3 +150,75 @@ def issue_credit(amount: int, max_results: int):
     let _ = fs::remove_dir_all(&ai_dir);
     let _ = fs::remove_dir_all(&empty_dir);
 }
+
+#[test]
+fn monorepo_root_scan_matches_subdir_reachability_despite_eval_name_collisions() {
+    let dir = temp_dir("monorepo_root_parity");
+    fs::create_dir_all(dir.join("chronicle/service")).unwrap();
+    fs::create_dir_all(dir.join("chronicle/src")).unwrap();
+    fs::create_dir_all(dir.join("evals")).unwrap();
+
+    fs::write(
+        dir.join("chronicle/src/claims.ts"),
+        r#"
+export class ClaimsStore {
+  #sql: any;
+  async insert(id: string) {
+    await this.#sql.query(`INSERT INTO claims (id) VALUES ($1)`, [id]);
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("chronicle/service/app.ts"),
+        r#"
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { ClaimsStore } from "../src/claims.ts";
+
+export function createHandler(store: ClaimsStore) {
+  return async function dispatch(req: IncomingMessage, res: ServerResponse) {
+    if (req.url === "/v1/claim") {
+      await store.insert("c1");
+    }
+    res.end("ok");
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    // Plant 4 identically named `insert` methods in evals/ to try to drown out `by_short_name`!
+    for i in 1..=4 {
+        fs::write(
+            dir.join(format!("evals/mock_{i}.ts")),
+            format!("export class Mock{i} {{ insert(x: string) {{ return x; }} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let root_init = init_forge_spec(&dir, &dir.join("forge.yaml"), true, false).expect("root init");
+    let sub_init = init_forge_spec(
+        &dir.join("chronicle"),
+        &dir.join("chronicle/forge.yaml"),
+        true,
+        false,
+    )
+    .expect("subdir init");
+
+    assert!(
+        root_init.yaml_content.contains("Entrypoint -> Sink:")
+            && root_init.yaml_content.contains("chronicle/src/claims.ts"),
+        "monorepo root init must trace chronicle/service/app.ts -> chronicle/src/claims.ts even with 4 evals/ mock collisions:\n{}",
+        root_init.yaml_content
+    );
+    assert!(
+        sub_init.yaml_content.contains("Entrypoint -> Sink:")
+            && sub_init.yaml_content.contains("src/claims.ts"),
+        "subdir init must also trace service/app.ts -> src/claims.ts:\n{}",
+        sub_init.yaml_content
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
