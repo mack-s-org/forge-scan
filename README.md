@@ -71,7 +71,8 @@ cp ~/.local/share/forge-scan/plugins/hooks/pre-commit .git/hooks/pre-commit && c
 
 ## Codebase Layout
 
-- [src/ast_extract.rs](src/ast_extract.rs) — `tree-sitter` polyglot call-site, `args[0]` SQLi, raw `node:http`/`Bun`/`Deno` entrypoints, Postgres/S3/AI HTTP sinks, and AI/MCP tool extraction.
+- [src/ast_extract.rs](src/ast_extract.rs) — `tree-sitter` polyglot call-site, `args[0]` SQLi, raw `node:http`/`Bun`/`Deno` entrypoints, Postgres/S3/AI HTTP sinks, and AI/MCP + raw LLM tool-dispatch extraction.
+- [src/ai_ssrf.rs](src/ai_ssrf.rs) — OWASP LLM02 model-output-to-sink taint (`LLM_OUTPUT_TO_SINK`), unvalidated structured LLM output (`LLM_UNVALIDATED_STRUCTURED_OUTPUT`), and server-side SSRF (`SSRF_UNVALIDATED_URL`).
 - [src/sql_config.rs](src/sql_config.rs) — SQL schema, `.env*`, and `Dockerfile`/`docker-compose` auditing.
 - [src/graph.rs](src/graph.rs) — Deterministic sink-first reverse call graph, outermost hop collapsing, loopback-only listener awareness, and cross-file entrypoint reachability.
 - [src/reporting.rs](src/reporting.rs) — OASIS SARIF 2.1.0 export, line-shift-stable baseline diffing (`--baseline` / `--write-baseline`), and auditable inline `forge-ignore` suppressions.

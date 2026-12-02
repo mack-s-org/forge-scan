@@ -222,7 +222,10 @@ export async function legacyQuery(tx: any, userId: string) {
         serde_json::from_str(&sarif_stdout).expect("stdout must be valid SARIF JSON");
     assert_eq!(sarif_val["version"], "2.1.0");
     assert_eq!(sarif_val["runs"][0]["tool"]["driver"]["name"], "forge-scan");
-    assert_eq!(sarif_val["runs"][0]["tool"]["driver"]["version"], "0.2.1");
+    assert_eq!(
+        sarif_val["runs"][0]["tool"]["driver"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     let results = sarif_val["runs"][0]["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["ruleId"], "RAW_SQL_INTERPOLATION");

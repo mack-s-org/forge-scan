@@ -653,6 +653,13 @@ fn analyze_function_node(
     let has_numeric_clamp = detect_numeric_clamp(body_text);
 
     // Check indirect prompt-to-tool taint (SDK calls AND raw HTTP AI API calls)
+    let has_inline_tools_schema = (body_text.contains("tools:")
+        || body_text.contains("\"tools\"")
+        || body_text.contains("tools="))
+        && (body_text.contains("\"function\"")
+            || body_text.contains("'function'")
+            || body_text.contains("input_schema")
+            || body_text.contains("function_declarations"));
     let has_llm_tool_binding = calls.iter().any(|c| {
         let low = c.callee.to_ascii_lowercase();
         let is_llm = low.contains("completions.create")
@@ -670,7 +677,8 @@ fn analyze_function_node(
                 || c.args_text.contains("tools:")
                 || c.args_text.contains("\"tools\"")
                 || c.args_text.contains("functions=")
-                || low.contains("bind_tools"))
+                || low.contains("bind_tools")
+                || has_inline_tools_schema)
     });
     let has_external_untrusted_input = detect_external_untrusted_input(body_text, &params);
 
@@ -809,6 +817,23 @@ fn analyze_function_node(
             });
         }
     }
+
+    // Check AI/LLM output-to-sink taint, unvalidated structured output, and SSRF
+    crate::ai_ssrf::analyze_ai_and_ssrf(
+        fn_node,
+        &name,
+        body_text,
+        &params,
+        &entrypoints,
+        &calls,
+        has_forge_wrapper,
+        is_client_component,
+        source,
+        rel_path,
+        lang,
+        bytes,
+        local_findings,
+    );
 
     // Check missing HTTP timeout inside function (server-side only)
     if !is_client_component {
@@ -1634,6 +1659,51 @@ fn detect_entrypoints(
                     label = format!("HTTP {name} ({rel_path})");
                 }
             }
+        }
+    }
+
+    // Raw OpenAI / Anthropic / Gemini tool-call dispatchers (no LangChain/MCP decorator required)
+    let is_named_tool_dispatcher = matches!(
+        lower_name.as_str(),
+        "executetool"
+            | "execute_tool"
+            | "runtool"
+            | "run_tool"
+            | "dispatchtool"
+            | "dispatch_tool"
+            | "handletoolcall"
+            | "handle_tool_call"
+            | "handletooluse"
+            | "handle_tool_use"
+            | "invoketool"
+            | "invoke_tool"
+            | "calltool"
+            | "call_tool"
+            | "runtoolcall"
+            | "run_tool_call"
+    ) && !params.is_empty();
+    let dispatches_raw_llm_tool_payload = (body_text.contains("tool_use")
+        || body_text.contains("tool_calls")
+        || body_text.contains("toolCalls")
+        || body_text.contains("function_call")
+        || body_text.contains("functionCall"))
+        && (body_text.contains(".name") || body_text.contains("[\"name\"]") || body_text.contains("['name']"))
+        && (body_text.contains("switch")
+            || body_text.contains("case ")
+            || body_text.contains("match ")
+            || body_text.contains("=== \"")
+            || body_text.contains("== \"")
+            || body_text.contains("=== '")
+            || body_text.contains("== '"));
+    if (is_named_tool_dispatcher || dispatches_raw_llm_tool_payload)
+        && !kinds.contains(&EntrypointKind::AiTool)
+    {
+        kinds.push(EntrypointKind::AiTool);
+        if ai_framework.is_none() {
+            ai_framework = Some("Raw LLM Tool Dispatch".to_string());
+        }
+        if label.is_empty() {
+            label = format!("LLM Tool Dispatch {name}");
         }
     }
 

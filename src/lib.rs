@@ -1,3 +1,4 @@
+pub mod ai_ssrf;
 pub mod ast_extract;
 pub mod blueprint;
 pub mod fingerprint;
