@@ -491,7 +491,10 @@ publicRoutes.post(
         init.yaml_content
     );
     let chk = check_forge_yaml_str(&init.yaml_content).expect("parse generated yaml");
-    assert!(chk.passed, "generated yaml must pass check: {chk:?}");
+    assert!(
+        !chk.passed && init.yaml_content.contains("# DETECTED MISSING IN CODE"),
+        "unguarded monorepo yaml must honestly fail check until guards are added: {chk:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

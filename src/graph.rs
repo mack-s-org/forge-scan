@@ -1,7 +1,7 @@
 use crate::ast_extract::FileAnalysis;
 use crate::model::{
-    extract_snippet, AiToolBlast, CoverageMetrics, DomainPack, EntrypointKind, Finding, Severity,
-    SinkCategory, SinkRecord,
+    extract_snippet, AiToolBlast, CoverageMetrics, DomainPack, EntrypointKind, Finding,
+    ObservedGuards, Severity, SinkCategory, SinkRecord,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -189,6 +189,21 @@ pub fn build_and_analyze_graph(
                 })
                 .collect();
 
+            let is_parameterized_sql = sm.category == SinkCategory::DbMutation
+                && (!call.has_dynamic_arg
+                    || call.args_text.contains("$1")
+                    || call.args_text.contains(", ["));
+            let observed_guards = compute_sink_observed_guards(
+                node_id,
+                verified,
+                sm.is_upsert_only,
+                is_parameterized_sql,
+                &rev_eps,
+                &rev,
+                &nodes,
+                analyses,
+            );
+
             sinks.push(SinkRecord {
                 rule_id: sm.rule_id.clone(),
                 category: sm.category,
@@ -201,6 +216,7 @@ pub fn build_and_analyze_graph(
                 matched_code: matched_code.clone(),
                 snippet: snippet.clone(),
                 reachable_entrypoints: ep_labels,
+                observed_guards,
             });
 
             // Flag unverified Payment or Hardware Actuator bypasses (highest-value Forge airlock targets!)
@@ -542,6 +558,32 @@ pub fn build_and_analyze_graph(
                 .map(|r| format!("{} [{}] ({}:{})", r.callee, r.category.label(), r.sink_file, r.sink_line))
                 .collect();
 
+            let tool_verified = f.has_forge_wrapper
+                || fa.is_isolated_relay
+                || (!reachable.is_empty() && reachable.iter().all(|r| r.any_forge_on_path));
+            let tool_observed = if tool_verified {
+                ObservedGuards::all_verified()
+            } else {
+                ObservedGuards {
+                    auth: f.has_auth_guard
+                        || fa.has_file_auth_guard
+                        || (!reachable.is_empty() && reachable.iter().all(|r| r.any_auth_on_path)),
+                    idempotency: f.has_idempotency_guard
+                        || (!reachable.is_empty()
+                            && reachable.iter().all(|r| r.any_idempotency_on_path)),
+                    rollback: f.has_rollback_guard,
+                    rate_limit: f.has_rate_limit_guard
+                        || fa.has_file_rate_limit
+                        || (!reachable.is_empty()
+                            && reachable.iter().all(|r| r.any_rate_limit_on_path)),
+                    tx_lock: f.has_tx_lock,
+                    numeric_clamp: (f.has_numeric_clamp || callee_clamped)
+                        && unclamped_params.is_empty(),
+                    parameterized_sql: false,
+                    tenant_scope: f.has_tenant_scope_guard,
+                }
+            };
+
             ai_tools.push(AiToolBlast {
                 name: f.name.clone(),
                 file: fa.rel_path.clone(),
@@ -553,6 +595,8 @@ pub fn build_and_analyze_graph(
                 unclamped_params: unclamped_params.clone(),
                 reachable_sinks: sink_labels.clone(),
                 prompt_taint_risk: f.has_llm_tool_binding && f.has_external_untrusted_input,
+                verified_by_forge: tool_verified,
+                observed_guards: tool_observed,
             });
 
             if let Some(worst) = reachable.iter().find(|r| !r.any_forge_on_path) {
@@ -893,6 +937,83 @@ fn find_unclamped_sensitive_params(f: &crate::ast_extract::FunctionInfo) -> Vec<
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_sink_observed_guards(
+    node_id: usize,
+    verified: bool,
+    is_upsert_only: bool,
+    is_parameterized_sql: bool,
+    rev_eps: &[(usize, Vec<usize>)],
+    rev: &[Vec<usize>],
+    nodes: &[FnNodeRef],
+    analyses: &[FileAnalysis],
+) -> ObservedGuards {
+    if verified {
+        return ObservedGuards::all_verified();
+    }
+    let path_has = |path: &[usize],
+                    pred: &dyn Fn(&FileAnalysis, &crate::ast_extract::FunctionInfo) -> bool|
+     -> bool {
+        path.iter().any(|&nid| {
+            let nref = &nodes[nid];
+            let fa = &analyses[nref.file_idx];
+            let f = &fa.functions[nref.fn_idx];
+            pred(fa, f)
+        })
+    };
+    if !rev_eps.is_empty() {
+        ObservedGuards {
+            auth: rev_eps
+                .iter()
+                .all(|(_, p)| path_has(p, &|_, f| f.has_auth_guard)),
+            idempotency: is_upsert_only
+                || rev_eps
+                    .iter()
+                    .all(|(_, p)| path_has(p, &|_, f| f.has_idempotency_guard)),
+            rollback: rev_eps
+                .iter()
+                .all(|(_, p)| path_has(p, &|_, f| f.has_rollback_guard)),
+            rate_limit: rev_eps
+                .iter()
+                .all(|(_, p)| path_has(p, &|_, f| f.has_rate_limit_guard)),
+            tx_lock: rev_eps
+                .iter()
+                .all(|(_, p)| path_has(p, &|_, f| f.has_tx_lock)),
+            numeric_clamp: rev_eps
+                .iter()
+                .all(|(_, p)| path_has(p, &|_, f| f.has_numeric_clamp)),
+            parameterized_sql: is_parameterized_sql,
+            tenant_scope: rev_eps
+                .iter()
+                .all(|(_, p)| path_has(p, &|_, f| f.has_tenant_scope_guard)),
+        }
+    } else {
+        let single = [node_id];
+        let caller_has_rollback = rev[node_id].iter().any(|&cid| {
+            let cref = &nodes[cid];
+            analyses[cref.file_idx].functions[cref.fn_idx].has_rollback_guard
+        });
+        let caller_has_tenant = rev[node_id].iter().any(|&cid| {
+            let cref = &nodes[cid];
+            analyses[cref.file_idx].functions[cref.fn_idx].has_tenant_scope_guard
+        });
+        ObservedGuards {
+            auth: path_has(&single, &|fa, f| f.has_auth_guard || fa.has_file_auth_guard),
+            idempotency: is_upsert_only || path_has(&single, &|_, f| f.has_idempotency_guard),
+            rollback: path_has(&single, &|fa, f| {
+                f.has_rollback_guard || fa.has_file_rollback_guard
+            }) || caller_has_rollback,
+            rate_limit: path_has(&single, &|fa, f| {
+                f.has_rate_limit_guard || fa.has_file_rate_limit
+            }),
+            tx_lock: path_has(&single, &|_, f| f.has_tx_lock),
+            numeric_clamp: path_has(&single, &|_, f| f.has_numeric_clamp),
+            parameterized_sql: is_parameterized_sql,
+            tenant_scope: path_has(&single, &|_, f| f.has_tenant_scope_guard) || caller_has_tenant,
+        }
+    }
 }
 
 fn trace_back_to_entrypoints(

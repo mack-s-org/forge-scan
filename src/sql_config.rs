@@ -360,6 +360,7 @@ pub fn analyze_sql_and_configs(
                                 matched_code: matched_code.clone(),
                                 snippet: snippet.clone(),
                                 reachable_entrypoints: Vec::new(),
+                                observed_guards: Default::default(),
                             });
                             if !up.contains(" WHERE ") && !up.contains("\nWHERE ") {
                                 findings.push(Finding {

@@ -214,8 +214,8 @@ export async function runMigrations(client: pg.PoolClient) {
         "reachable webhook handler MUST be synthesized in forge.yaml:\n{yaml}"
     );
     assert!(
-        yaml.contains("idempotent_tx_id"),
-        "webhook flow MUST auto-attach idempotent_tx_id guard from WEBHOOK_MISSING_IDEMPOTENCY:\n{yaml}"
+        yaml.contains("# DETECTED MISSING IN CODE: idempotent_tx_id"),
+        "webhook flow MUST flag missing idempotent_tx_id from WEBHOOK_MISSING_IDEMPOTENCY:\n{yaml}"
     );
     assert!(
         yaml.contains("name: create_login_transaction_db_write"),
@@ -250,7 +250,10 @@ export async function runMigrations(client: pg.PoolClient) {
     }
 
     let chk = check_forge_yaml_str(yaml).expect("parse yaml");
-    assert!(chk.passed, "synthesized yaml must pass forge-scan check: {chk:?}");
+    assert!(
+        !chk.passed && yaml.contains("# DETECTED MISSING IN CODE"),
+        "unguarded synthesized yaml must honestly fail forge-scan check: {chk:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

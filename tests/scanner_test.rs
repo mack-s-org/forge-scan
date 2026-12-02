@@ -194,8 +194,8 @@ export async function POST(req: Request) {
     let chk = forge_scan::blueprint::check_forge_yaml_str(&init.yaml_content)
         .expect("synthesized forge.yaml must parse in local verifier");
     assert!(
-        chk.passed,
-        "synthesized forge.yaml must pass forge-scan check: {chk:?}\n{}",
+        !chk.passed && init.yaml_content.contains("# DETECTED MISSING IN CODE"),
+        "unguarded polyglot repo must honestly fail forge-scan check with DETECTED MISSING IN CODE comments: {chk:?}\n{}",
         init.yaml_content
     );
 

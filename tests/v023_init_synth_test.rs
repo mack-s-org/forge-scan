@@ -107,13 +107,14 @@ createServer((req, res) => void handle(req, res)).listen(4848, "127.0.0.1");
         "expected real Entrypoint -> Sink provenance comment:\n{yaml}"
     );
 
-    // Synthesized forge.yaml MUST immediately pass `forge-scan check`!
+    // Unguarded synthesized forge.yaml MUST parse cleanly and honestly FAIL `forge-scan check`
+    // until missing rollback/finality/auth guards are added in code or locked with forge_sdk!
     let check = check_forge_yaml_str(yaml).expect("parse synthesized forge.yaml");
     assert!(
-        check.passed,
-        "synthesized forge.yaml must pass local blueprint verifier: {check:?}\n{yaml}"
+        !check.passed && yaml.contains("# DETECTED MISSING IN CODE"),
+        "unguarded repo forge.yaml must honestly fail local blueprint verifier: {check:?}\n{yaml}"
     );
-    assert!(check.violations.is_empty());
+    assert!(!check.violations.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -136,7 +137,10 @@ def issue_credit(amount: int, max_results: int):
     assert!(ai_init.yaml_content.contains("amount:"));
     assert!(ai_init.yaml_content.contains("max_results:"));
     let ai_chk = check_forge_yaml_str(&ai_init.yaml_content).expect("check ai yaml");
-    assert!(ai_chk.passed, "ai tool forge.yaml must pass check: {ai_chk:?}");
+    assert!(
+        !ai_chk.passed && ai_init.yaml_content.contains("# DETECTED MISSING IN CODE"),
+        "unguarded ai tool forge.yaml must honestly fail check until guarded: {ai_chk:?}"
+    );
 
     // Empty repo with 0 sinks/tools still gets a valid minimal starter template
     let empty_dir = temp_dir("empty_repo");

@@ -1,4 +1,4 @@
-use crate::model::{AiToolBlast, Finding, ScanReport, SinkCategory, SinkRecord};
+use crate::model::{AiToolBlast, Finding, ObservedGuards, ScanReport, SinkCategory, SinkRecord};
 use crate::scanner::{scan_repo, ScanOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -401,9 +401,12 @@ struct SynthesizedFlow {
     name: String,
     kind: String,
     unit: String,
+    rollback_enabled: bool,
+    finality_checked: bool,
     route: Option<String>,
     params: Vec<(String, i64, i64)>,
     policy_guards: Vec<String>,
+    missing_guards: Vec<String>,
 }
 
 fn is_eval_or_sandbox_path(rel_path: &str) -> bool {
@@ -867,6 +870,86 @@ fn enrich_guards_from_findings(
     }
 }
 
+fn split_observed_and_missing_guards(
+    base_obs: &ObservedGuards,
+    verified_by_forge: bool,
+    expected_guards: Vec<String>,
+    sink_file: &str,
+    reachable_entrypoints: &[String],
+    findings: &[Finding],
+) -> (Vec<String>, Vec<String>, bool, bool) {
+    let mut obs = base_obs.clone();
+    if !verified_by_forge {
+        for f in findings {
+            if !finding_matches_sink_or_entrypoints(f, sink_file, reachable_entrypoints) {
+                continue;
+            }
+            match f.rule_id.as_str() {
+                "AUTH_IDOR_WAYPOINT" => obs.auth = false,
+                "WEBHOOK_MISSING_IDEMPOTENCY" | "ON_CONFLICT_BLIND_DUPLICATE" => {
+                    obs.idempotency = false;
+                }
+                "TOCTOU_RACE" | "ASYNC_CHECK_AWAIT_WRITE_RACE" => {
+                    obs.tx_lock = false;
+                }
+                "RAW_SQL_INTERPOLATION" | "LLM_OUTPUT_TO_SINK" => {
+                    obs.parameterized_sql = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let rollback_enabled = verified_by_forge || obs.rollback;
+    let finality_checked = verified_by_forge || obs.idempotency;
+
+    let mut observed: Vec<String> = Vec::new();
+    let mut push_obs = |g: &str| {
+        if !observed.iter().any(|x| x == g) {
+            observed.push(g.to_string());
+        }
+    };
+
+    if verified_by_forge {
+        push_obs("forge_airlock");
+        for g in &expected_guards {
+            push_obs(g);
+        }
+    } else {
+        if obs.auth {
+            push_obs("authenticated_user");
+        }
+        if obs.idempotency {
+            push_obs("idempotent_tx_id");
+        }
+        if obs.rollback {
+            push_obs("atomic_hold_commit");
+        }
+        if obs.tx_lock {
+            push_obs("atomic_tx_lock");
+        }
+        if obs.rate_limit {
+            push_obs("rate_limit_quota");
+        }
+        if obs.numeric_clamp {
+            push_obs("numeric_clamp");
+        }
+        if obs.parameterized_sql {
+            push_obs("parameterized_sql_only");
+        }
+        if obs.tenant_scope {
+            push_obs("tenant_scope_guard");
+        }
+    }
+
+    let missing: Vec<String> = expected_guards
+        .into_iter()
+        .filter(|g| !observed.iter().any(|o| o == g))
+        .collect();
+
+    (observed, missing, rollback_enabled, finality_checked)
+}
+
 fn synthesize_ai_tool_flow(
     tool: &AiToolBlast,
     findings: &[Finding],
@@ -917,15 +1000,25 @@ fn synthesize_ai_tool_flow(
         params.push(("max_calls".to_string(), 1, 100));
     }
 
-    let mut guards = vec![
+    let mut expected_guards = vec![
         "authenticated_user".to_string(),
         "numeric_clamp".to_string(),
         "ai_tool_airlock".to_string(),
     ];
     if tool.prompt_taint_risk {
-        guards.push("prompt_injection_isolation".to_string());
+        expected_guards.push("prompt_injection_isolation".to_string());
     }
-    enrich_guards_from_findings(&mut guards, &tool.file, &[], findings);
+    enrich_guards_from_findings(&mut expected_guards, &tool.file, &[], findings);
+
+    let (policy_guards, missing_guards, rollback_enabled, finality_checked) =
+        split_observed_and_missing_guards(
+            &tool.observed_guards,
+            tool.verified_by_forge,
+            expected_guards,
+            &tool.file,
+            &[],
+            findings,
+        );
 
     let mut comments = vec![format!(
         "AI/MCP Tool: {} ({}:{}) [{}]",
@@ -940,9 +1033,12 @@ fn synthesize_ai_tool_flow(
         name,
         kind: "guardrail_tool".to_string(),
         unit: unit.to_string(),
+        rollback_enabled,
+        finality_checked,
         route: None,
         params,
-        policy_guards: guards,
+        policy_guards,
+        missing_guards,
     }
 }
 
@@ -1068,22 +1164,34 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
         ));
 
         let (pname, pmin, pmax) = sub.default_param();
-        let mut guards = sub.default_guards();
+        let mut expected_guards = sub.default_guards();
         enrich_guards_from_findings(
-            &mut guards,
+            &mut expected_guards,
             &sink.file,
             &sink.reachable_entrypoints,
             &report.findings,
         );
+        let (policy_guards, missing_guards, rollback_enabled, finality_checked) =
+            split_observed_and_missing_guards(
+                &sink.observed_guards,
+                sink.verified_by_forge,
+                expected_guards,
+                &sink.file,
+                &sink.reachable_entrypoints,
+                &report.findings,
+            );
 
         flows.push(SynthesizedFlow {
             comments,
             name,
             kind: sub.flow_kind().to_string(),
             unit: sub.unit().to_string(),
+            rollback_enabled,
+            finality_checked,
             route,
             params: vec![(pname.to_string(), pmin, pmax)],
-            policy_guards: guards,
+            policy_guards,
+            missing_guards,
         });
     }
 
@@ -1185,12 +1293,15 @@ fn synthesize_flows(report: &ScanReport) -> Vec<SynthesizedFlow> {
             name: "ledger_airlock".to_string(),
             kind: "saga_hold".to_string(),
             unit: "USD_CENTS".to_string(),
+            rollback_enabled: true,
+            finality_checked: true,
             route: Some("/api/withdraw".to_string()),
             params: vec![("amount".to_string(), 1, 10_000)],
             policy_guards: vec![
                 "authenticated_user".to_string(),
                 "atomic_hold_commit".to_string(),
             ],
+            missing_guards: Vec::new(),
         });
     }
 
@@ -1211,8 +1322,29 @@ fn push_grouped_sink_flow(
     let stem = file_stem_ident(file);
     let name = build_flow_name(&stem, "", sub.suffix(), used_names);
     let (pname, pmin, pmax) = sub.default_param();
-    let mut guards = sub.default_guards();
-    enrich_guards_from_findings(&mut guards, file, &[], findings);
+    let mut expected_guards = sub.default_guards();
+    enrich_guards_from_findings(&mut expected_guards, file, &[], findings);
+
+    let all_verified = members.iter().all(|m| m.verified_by_forge);
+    let combined_obs = ObservedGuards {
+        auth: members.iter().all(|m| m.observed_guards.auth),
+        idempotency: members.iter().all(|m| m.observed_guards.idempotency),
+        rollback: members.iter().all(|m| m.observed_guards.rollback),
+        rate_limit: members.iter().all(|m| m.observed_guards.rate_limit),
+        tx_lock: members.iter().all(|m| m.observed_guards.tx_lock),
+        numeric_clamp: members.iter().all(|m| m.observed_guards.numeric_clamp),
+        parameterized_sql: members.iter().all(|m| m.observed_guards.parameterized_sql),
+        tenant_scope: members.iter().all(|m| m.observed_guards.tenant_scope),
+    };
+    let (policy_guards, missing_guards, rollback_enabled, finality_checked) =
+        split_observed_and_missing_guards(
+            &combined_obs,
+            all_verified,
+            expected_guards,
+            file,
+            &[],
+            findings,
+        );
 
     let site_note = if members.len() > 1 {
         format!(" [{} call sites in {}]", members.len(), file)
@@ -1232,9 +1364,12 @@ fn push_grouped_sink_flow(
         name,
         kind: sub.flow_kind().to_string(),
         unit: sub.unit().to_string(),
+        rollback_enabled,
+        finality_checked,
         route: None,
         params: vec![(pname.to_string(), pmin, pmax)],
-        policy_guards: guards,
+        policy_guards,
+        missing_guards,
     });
 }
 
@@ -1271,8 +1406,20 @@ fn render_starter_forge_yaml(report: &ScanReport) -> String {
         out.push_str(&format!("    kind: {}\n", fl.kind));
         out.push_str(&format!("    unit: {}\n", fl.unit));
         out.push_str(&format!("    output_unit: {}\n", fl.unit));
-        out.push_str("    rollback_enabled: true\n");
-        out.push_str("    finality: checked\n");
+        if fl.rollback_enabled {
+            out.push_str("    rollback_enabled: true\n");
+        } else {
+            out.push_str(
+                "    rollback_enabled: false  # DETECTED MISSING IN CODE: no transaction/rollback boundary observed; add rollback or lock with forge_sdk\n",
+            );
+        }
+        if fl.finality_checked {
+            out.push_str("    finality: checked\n");
+        } else {
+            out.push_str(
+                "    finality: unchecked  # DETECTED MISSING IN CODE: no idempotency_key / event_id dedup observed; add idempotency or lock with forge_sdk\n",
+            );
+        }
         if let Some(ref route) = fl.route {
             out.push_str(&format!("    route: {route}\n"));
         }
@@ -1283,9 +1430,21 @@ fn render_starter_forge_yaml(report: &ScanReport) -> String {
             out.push_str(&format!("        max: {pmax}\n"));
             out.push_str("        integer_only: true\n");
         }
-        out.push_str("    policy_guards:\n");
-        for g in &fl.policy_guards {
-            out.push_str(&format!("      - {g}\n"));
+        if fl.policy_guards.is_empty() {
+            out.push_str(
+                "    policy_guards: []  # DETECTED MISSING IN CODE: no auth, idempotency, or lock guards observed\n",
+            );
+            for mg in &fl.missing_guards {
+                out.push_str(&format!("      # DETECTED MISSING IN CODE: {mg}\n"));
+            }
+        } else {
+            out.push_str("    policy_guards:\n");
+            for g in &fl.policy_guards {
+                out.push_str(&format!("      - {g}\n"));
+            }
+            for mg in &fl.missing_guards {
+                out.push_str(&format!("      # DETECTED MISSING IN CODE: {mg}\n"));
+            }
         }
     }
 

@@ -51,6 +51,8 @@ pub struct FunctionInfo {
     pub has_auth_guard: bool,
     pub has_tx_lock: bool,
     pub has_idempotency_guard: bool,
+    pub has_rollback_guard: bool,
+    pub has_tenant_scope_guard: bool,
     pub has_rate_limit_guard: bool,
     pub has_forge_wrapper: bool,
     pub has_numeric_clamp: bool,
@@ -73,6 +75,7 @@ pub struct FileAnalysis {
     pub has_file_auth_guard: bool,
     pub has_file_rate_limit: bool,
     pub has_file_forge_wrapper: bool,
+    pub has_file_rollback_guard: bool,
     pub loopback_bind_host: Option<String>,
     pub functions: Vec<FunctionInfo>,
     pub local_findings: Vec<Finding>,
@@ -135,6 +138,7 @@ pub fn analyze_code_file(
     let has_file_auth_guard = contains_any_symbol(source, &catalog.auth_guards.symbols);
     let has_file_rate_limit = contains_any_symbol(source, &catalog.rate_limit_guards.symbols);
     let has_file_forge_wrapper = contains_any_symbol(source, &catalog.verified_wrappers.symbols);
+    let has_file_rollback_guard = detect_rollback_guard(source);
 
     // Extract functions + module-level scope
     let mut functions = Vec::new();
@@ -207,6 +211,7 @@ pub fn analyze_code_file(
         has_file_auth_guard,
         has_file_rate_limit,
         has_file_forge_wrapper,
+        has_file_rollback_guard,
         loopback_bind_host,
         functions,
         local_findings,
@@ -727,6 +732,8 @@ fn analyze_function_node(
             .any(|d| contains_any_symbol(d, &catalog.auth_guards.symbols));
     let has_tx_lock = contains_any_symbol(body_text, &catalog.transaction_locks.symbols);
     let has_idempotency_guard = contains_any_symbol(body_text, &catalog.idempotency_guards.symbols);
+    let has_rollback_guard = detect_rollback_guard(body_text);
+    let has_tenant_scope_guard = detect_tenant_scope_guard(body_text);
     let has_rate_limit_guard = contains_any_symbol(body_text, &catalog.rate_limit_guards.symbols)
         || decorators
             .iter()
@@ -951,6 +958,8 @@ fn analyze_function_node(
         has_auth_guard,
         has_tx_lock,
         has_idempotency_guard,
+        has_rollback_guard,
+        has_tenant_scope_guard,
         has_rate_limit_guard,
         has_forge_wrapper,
         has_numeric_clamp,
@@ -1071,6 +1080,8 @@ fn extract_module_scope(
         has_auth_guard: contains_any_symbol(source, &catalog.auth_guards.symbols),
         has_tx_lock: contains_any_symbol(source, &catalog.transaction_locks.symbols),
         has_idempotency_guard: contains_any_symbol(source, &catalog.idempotency_guards.symbols),
+        has_rollback_guard: detect_rollback_guard(source),
+        has_tenant_scope_guard: detect_tenant_scope_guard(source),
         has_rate_limit_guard: contains_any_symbol(source, &catalog.rate_limit_guards.symbols),
         has_forge_wrapper: has_file_forge_wrapper,
         has_numeric_clamp: false,
@@ -3964,6 +3975,75 @@ fn detect_numeric_clamp(body_text: &str) -> bool {
         || body_text.contains(" < ")
         || body_text.contains(" >= ")
         || body_text.contains(" <= ")
+}
+
+fn detect_rollback_guard(body_text: &str) -> bool {
+    const ROLLBACK_MARKERS: &[&str] = &[
+        "ROLLBACK",
+        "SAVEPOINT",
+        "rollback(",
+        ".rollback",
+        "rollbackTransaction",
+        "rollback_transaction",
+        "rollbackSql",
+        "rollback_sql",
+        "BEGIN TRANSACTION",
+        "beginTransaction",
+        "begin_transaction",
+        "start_transaction",
+        "$transaction",
+        "db.transaction",
+        "conn.transaction",
+        "session.begin",
+        "withTransaction",
+        "with_transaction",
+        "withTx",
+        "runInTransaction",
+        "run_in_transaction",
+        "inTransaction",
+        "in_transaction",
+        "executeTransaction",
+        "execute_transaction",
+        "atomic(",
+        "compensate(",
+        "forge_hold",
+        "OpHold",
+    ];
+    ROLLBACK_MARKERS.iter().any(|m| body_text.contains(m))
+}
+
+fn detect_tenant_scope_guard(body_text: &str) -> bool {
+    const TENANT_MARKERS: &[&str] = &[
+        "establishTenantContext",
+        "setTenantContext",
+        "withTenantContext",
+        "withTenant",
+        "with_tenant",
+        "tenantScope",
+        "tenant_scope",
+        "requireTenant",
+        "require_tenant",
+        "assertTenant",
+        "assert_tenant",
+        "checkTenant",
+        "check_tenant",
+        "app.tenant",
+        "app.org_id",
+        "app.household",
+        "current_setting('app.",
+        "set_config('app.",
+        "tenant_id =",
+        "tenant_id=$",
+        "org_id =",
+        "org_id=$",
+        "organization_id =",
+        "organization_id=$",
+        "household_id =",
+        "household_id=$",
+        "workspace_id =",
+        "workspace_id=$",
+    ];
+    TENANT_MARKERS.iter().any(|m| body_text.contains(m))
 }
 
 fn detect_external_untrusted_input(body_text: &str, params: &[ParamInfo]) -> bool {

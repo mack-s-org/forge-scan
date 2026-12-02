@@ -680,6 +680,75 @@ fn run_node_tmp_harness(
         .map_err(|e| format!("invalid node harness JSON: {e}"))
 }
 
+fn is_read_only_http_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
+}
+
+fn is_idempotent_replay_response(headers_lower: &str, body: &str) -> bool {
+    const REPLAY_HEADERS: &[&str] = &[
+        "idempotency-replayed: true",
+        "x-idempotent-replay: true",
+        "x-idempotency-replayed: true",
+        "idempotency-status: replayed",
+        "x-cache: hit",
+    ];
+    if REPLAY_HEADERS.iter().any(|h| headers_lower.contains(h)) {
+        return true;
+    }
+    let compact: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    const REPLAY_JSON_MARKERS: &[&str] = &[
+        "\"duplicate\":true",
+        "\"replayed\":true",
+        "\"idempotent\":true",
+        "\"already_processed\":true",
+        "\"alreadyprocessed\":true",
+        "\"already_exists\":true",
+        "\"alreadyexists\":true",
+        "\"deduplicated\":true",
+        "\"created\":false",
+        "\"inserted\":false",
+        "\"status\":\"duplicate\"",
+        "\"status\":\"already_processed\"",
+        "\"status\":\"replayed\"",
+        "\"status\":\"noop\"",
+        "\"status\":\"unchanged\"",
+    ];
+    REPLAY_JSON_MARKERS.iter().any(|m| compact.contains(m))
+}
+
+fn body_contains_concrete_entity_id(body: &str) -> bool {
+    let compact: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    const ENTITY_ID_FIELDS: &[&str] = &[
+        "\"id\":",
+        "\"event_id\":",
+        "\"eventid\":",
+        "\"tx_id\":",
+        "\"txid\":",
+        "\"turn_id\":",
+        "\"turnid\":",
+        "\"claim_id\":",
+        "\"claimid\":",
+        "\"receipt\":",
+        "\"hash\":",
+        "\"sha256\":",
+        "\"seq\":",
+        "\"sequence\":",
+        "\"revision\":",
+    ];
+    ENTITY_ID_FIELDS.iter().any(|k| compact.contains(k))
+}
+
 /// Pure-Rust OS-barrier concurrent HTTP race attacker, strictly restricted to loopback (`127.0.0.1` / `localhost`).
 fn run_loopback_http_barrier_race(
     url: &str,
@@ -712,11 +781,24 @@ fn run_loopback_http_barrier_race(
         return Err(format!("cannot connect to loopback `{addr}`: {e}"));
     }
 
-    let body_str = body.unwrap_or("{\"account\":\"acct_1\",\"amount\":100,\"tx_id\":\"forge_barrier_tx_001\"}");
-    let raw_req = format!(
-        "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
-        body_str.len()
-    );
+    let read_only = is_read_only_http_method(method);
+    let (body_str, raw_req) = if read_only && body.is_none() {
+        (
+            "",
+            format!(
+                "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    } else {
+        let b = body.unwrap_or("{\"account\":\"acct_1\",\"amount\":100,\"tx_id\":\"forge_barrier_tx_001\"}");
+        (
+            b,
+            format!(
+                "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+        )
+    };
 
     let barrier = Arc::new(Barrier::new(workers));
     let mut handles = Vec::with_capacity(workers);
@@ -724,19 +806,19 @@ fn run_loopback_http_barrier_race(
         let b = Arc::clone(&barrier);
         let a = addr.clone();
         let req = raw_req.clone();
-        handles.push(thread::spawn(move || -> (u16, String) {
+        handles.push(thread::spawn(move || -> (u16, String, String) {
             let Ok(mut stream) = TcpStream::connect(&a) else {
                 b.wait();
-                return (0, String::new());
+                return (0, String::new(), String::new());
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
             b.wait();
             if stream.write_all(req.as_bytes()).is_err() {
-                return (0, String::new());
+                return (0, String::new(), String::new());
             }
             let mut resp = Vec::new();
-            let mut buf = [0u8; 1024];
+            let mut buf = [0u8; 2048];
             if let Ok(n) = stream.read(&mut buf) {
                 resp.extend_from_slice(&buf[..n]);
             }
@@ -746,49 +828,107 @@ fn run_loopback_http_barrier_race(
                 .nth(1)
                 .and_then(|code| code.parse::<u16>().ok())
                 .unwrap_or(0);
-            let body_part = txt
-                .split("\r\n\r\n")
-                .nth(1)
-                .unwrap_or("")
+            let (hdr_part, body_raw) = txt.split_once("\r\n\r\n").unwrap_or((txt.as_str(), ""));
+            let headers_lower = hdr_part.to_ascii_lowercase();
+            let body_part = body_raw
                 .trim()
                 .chars()
-                .take(160)
+                .take(256)
                 .collect::<String>();
-            (status, body_part)
+            (status, headers_lower, body_part)
         }));
     }
 
     let mut outcomes = Vec::with_capacity(workers);
     for h in handles {
-        outcomes.push(h.join().unwrap_or((0, String::new())));
+        outcomes.push(h.join().unwrap_or((0, String::new(), String::new())));
     }
-    let ok_2xx: Vec<&(u16, String)> = outcomes
+
+    // 1. Report server 5xx crashes under concurrent load for any method (including GET)
+    let err_5xx: Vec<&(u16, String, String)> = outcomes
         .iter()
-        .filter(|(c, _)| (200..300).contains(c))
+        .filter(|(c, _, _)| (500..600).contains(c))
         .collect();
-    if ok_2xx.len() > 1 {
-        let sample_bodies: Vec<&str> = ok_2xx
-            .iter()
-            .take(3)
-            .map(|(_, b)| b.as_str())
-            .collect();
+    if !err_5xx.is_empty() {
+        let sample_bodies: Vec<&str> = err_5xx.iter().take(3).map(|(_, _, b)| b.as_str()).collect();
         return Ok(Some(ConfirmedExploit {
-            kind: ExploitKind::ConfirmedRace,
-            severity: Severity::Critical,
-            source_rule_id: "LOCAL_HTTP_BARRIER_RACE".to_string(),
+            kind: ExploitKind::ConfirmedPanic,
+            severity: Severity::High,
+            source_rule_id: "LOCAL_HTTP_CONCURRENT_500".to_string(),
             file: url.to_string(),
             line: 1,
             function_name: format!("{method} {req_path}"),
             inputs: format!("workers={workers}, body={body_str}"),
             evidence: format!(
-                "{}/{workers} OS-barrier concurrent HTTP requests returned 2xx for identical single-use/full-balance payload; sample responses: {:?}",
-                ok_2xx.len(),
+                "{}/{workers} concurrent HTTP requests returned 5xx; sample responses: {:?}",
+                err_5xx.len(),
                 sample_bodies
             ),
             snippet: format!("> {method} {url}\n  body: {body_str}"),
         }));
     }
-    Ok(None)
+
+    // 2. Read-only HTTP methods (GET/HEAD/OPTIONS) returning 2xx concurrently are NOT a race condition
+    if read_only {
+        return Ok(None);
+    }
+
+    let ok_2xx: Vec<&(u16, String, String)> = outcomes
+        .iter()
+        .filter(|(c, _, _)| (200..300).contains(c))
+        .collect();
+    if ok_2xx.len() <= 1 {
+        return Ok(None);
+    }
+
+    // 3. Respect idempotent-200 APIs:
+    //    (a) Explicit replay header or JSON dedup/replay marker (`duplicate: true`, `replayed: true`, `created: false`, etc.)
+    let fresh_2xx_count = ok_2xx
+        .iter()
+        .filter(|(_, hdrs, b)| !is_idempotent_replay_response(hdrs, b))
+        .count();
+    if fresh_2xx_count <= 1 {
+        return Ok(None);
+    }
+
+    //    (b) Standard REST idempotent create-or-return-existing: exactly one `201 Created` and remaining `200 OK`
+    let created_201 = ok_2xx.iter().filter(|(c, _, _)| *c == 201).count();
+    if created_201 == 1 && ok_2xx.iter().all(|(c, _, _)| *c == 201 || *c == 200) {
+        return Ok(None);
+    }
+
+    //    (c) Cached identical idempotent-200 entity response: all 2xx responses return the exact same
+    //        non-empty JSON body containing a concrete entity/sequence/hash identifier (`id`, `seq`, `hash`, `tx_id`, etc.)
+    let unique_bodies: HashSet<&str> = ok_2xx.iter().map(|(_, _, b)| b.as_str()).collect();
+    if unique_bodies.len() == 1
+        && unique_bodies
+            .iter()
+            .next()
+            .is_some_and(|b| !b.is_empty() && body_contains_concrete_entity_id(b))
+    {
+        return Ok(None);
+    }
+
+    let sample_bodies: Vec<&str> = ok_2xx
+        .iter()
+        .take(3)
+        .map(|(_, _, b)| b.as_str())
+        .collect();
+    Ok(Some(ConfirmedExploit {
+        kind: ExploitKind::ConfirmedRace,
+        severity: Severity::Critical,
+        source_rule_id: "LOCAL_HTTP_BARRIER_RACE".to_string(),
+        file: url.to_string(),
+        line: 1,
+        function_name: format!("{method} {req_path}"),
+        inputs: format!("workers={workers}, body={body_str}"),
+        evidence: format!(
+            "{}/{workers} OS-barrier concurrent HTTP requests returned 2xx for identical single-use/full-balance payload; sample responses: {:?}",
+            ok_2xx.len(),
+            sample_bodies
+        ),
+        snippet: format!("> {method} {url}\n  body: {body_str}"),
+    }))
 }
 
 #[derive(Debug, Clone)]

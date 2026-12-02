@@ -239,6 +239,41 @@ pub struct Finding {
     pub loopback_only: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedGuards {
+    #[serde(default)]
+    pub auth: bool,
+    #[serde(default)]
+    pub idempotency: bool,
+    #[serde(default)]
+    pub rollback: bool,
+    #[serde(default)]
+    pub rate_limit: bool,
+    #[serde(default)]
+    pub tx_lock: bool,
+    #[serde(default)]
+    pub numeric_clamp: bool,
+    #[serde(default)]
+    pub parameterized_sql: bool,
+    #[serde(default)]
+    pub tenant_scope: bool,
+}
+
+impl ObservedGuards {
+    pub fn all_verified() -> Self {
+        Self {
+            auth: true,
+            idempotency: true,
+            rollback: true,
+            rate_limit: true,
+            tx_lock: true,
+            numeric_clamp: true,
+            parameterized_sql: true,
+            tenant_scope: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkRecord {
     pub rule_id: String,
@@ -252,6 +287,8 @@ pub struct SinkRecord {
     pub matched_code: String,
     pub snippet: String,
     pub reachable_entrypoints: Vec<String>,
+    #[serde(default)]
+    pub observed_guards: ObservedGuards,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +300,10 @@ pub struct AiToolBlast {
     pub unclamped_params: Vec<String>,
     pub reachable_sinks: Vec<String>,
     pub prompt_taint_risk: bool,
+    #[serde(default)]
+    pub verified_by_forge: bool,
+    #[serde(default)]
+    pub observed_guards: ObservedGuards,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
