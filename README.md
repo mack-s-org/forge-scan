@@ -7,13 +7,7 @@ Zero background daemons. Zero network calls during scanning.
 ## Quick Install
 
 ```sh
-curl -fsSL https://forge.sh/install.sh | sh && forge-scan scan .
-```
-
-Or install directly from GitHub Releases:
-
-```sh
-curl -fsSL https://github.com/mack-s-org/forge-scan/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/mack-s-org/forge-scan/releases/latest/download/install.sh | sh && ~/.local/bin/forge-scan scan .
 ```
 
 The installer detects `darwin-arm64`, `darwin-x86_64`, `linux-arm64`, or `linux-x86_64`, verifies the tarball against `SHA256SUMS` before extraction, and installs `forge-scan` to `~/.local/bin/forge-scan` plus native agent plugins to `~/.local/share/forge-scan/plugins`.
@@ -22,13 +16,13 @@ The installer detects `darwin-arm64`, `darwin-x86_64`, `linux-arm64`, or `linux-
 
 ```sh
 # Fast polyglot sink scan (Python, TypeScript/JS, Rust, Go, SQL)
-forge-scan scan .
+~/.local/bin/forge-scan scan .
 
 # Live barrier-synchronized race & boundary fuzzing against a local server
-forge-scan fuzz . --workers 20 --url http://127.0.0.1:8000/withdraw
+~/.local/bin/forge-scan fuzz . --workers 20 --url http://127.0.0.1:8000/withdraw
 
 # Draft starter forge.yaml rules for discovered critical sinks
-forge-scan init .
+~/.local/bin/forge-scan init .
 ```
 
 ## Native Agent Hooks (Zero MCP Overhead)
@@ -47,7 +41,13 @@ cp ~/.local/share/forge-scan/plugins/codex/AGENTS.md ./AGENTS.forge-scan.md && m
 cp ~/.local/share/forge-scan/plugins/hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 ```
 
+## Uninstall
+
+```sh
+rm -rf ~/.local/bin/forge-scan ~/.local/share/forge-scan
+```
+
 ---
 
 **Scanner CLI:** Free binary distribution.
-**Proof Engine:** By invitation at [https://forge.sh](https://forge.sh).
+**Proof Engine:** By invitation.
