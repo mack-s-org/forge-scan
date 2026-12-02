@@ -3,8 +3,10 @@ use forge_scan::blueprint::{
 };
 use forge_scan::fuzz::{format_fuzz_text, fuzz_repo, FuzzOptions};
 use forge_scan::init_spec::init_forge_spec;
+use forge_scan::reporting::{format_sarif_report, write_baseline_file};
 use forge_scan::scanner::{format_text_report, scan_repo, ScanOptions};
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process;
 
@@ -12,7 +14,7 @@ fn print_usage() {
     eprintln!(
         "forge-scan v{} — 100% local-first polyglot sink-first scanner, white-box fuzzer & blueprint verifier\n\n\
          USAGE:\n\
-           forge-scan scan <dir> [--json] [--strict] [--diff] [--include-tests] [--rules <sinks.toml>] [--max-findings N]\n\
+           forge-scan scan <dir> [--json] [--sarif] [--sarif-out <file>] [--baseline <file>] [--write-baseline <file>] [--strict] [--diff] [--include-tests] [--rules <sinks.toml>] [--max-findings N]\n\
            forge-scan fuzz <dir> [--json] [--strict] [--spec forge.yaml] [--steps N] [--workers N] [--timeout-ms N] [--include-tests] [--url http://127.0.0.1:<port>/...] [--method POST] [--body '<json>']\n\
            forge-scan init <dir> [--out forge.yaml] [--dry-run] [--llm] [--json]\n\
            forge-scan check <forge.yaml> [--json]\n\
@@ -47,6 +49,10 @@ fn main() {
 fn cmd_scan(args: &[String]) {
     let mut dir: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut sarif_out = false;
+    let mut sarif_file: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut write_baseline_path: Option<PathBuf> = None;
     let mut strict = false;
     let mut diff_only = false;
     let mut include_tests = false;
@@ -57,6 +63,31 @@ fn cmd_scan(args: &[String]) {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_out = true,
+            "--sarif" => sarif_out = true,
+            "--sarif-out" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing path after --sarif-out");
+                    process::exit(2);
+                }
+                sarif_file = Some(PathBuf::from(&args[i]));
+            }
+            "--baseline" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing path after --baseline");
+                    process::exit(2);
+                }
+                baseline_path = Some(PathBuf::from(&args[i]));
+            }
+            "--write-baseline" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing path after --write-baseline");
+                    process::exit(2);
+                }
+                write_baseline_path = Some(PathBuf::from(&args[i]));
+            }
             "--strict" => strict = true,
             "--diff" => diff_only = true,
             "--include-tests" => include_tests = true,
@@ -104,6 +135,7 @@ fn cmd_scan(args: &[String]) {
         include_tests,
         rules_override,
         max_findings,
+        baseline_path,
     };
 
     let report = match scan_repo(&opts) {
@@ -114,7 +146,52 @@ fn cmd_scan(args: &[String]) {
         }
     };
 
-    if json_out {
+    if let Some(ref bpath) = write_baseline_path {
+        match write_baseline_file(bpath, &report.findings) {
+            Ok(count) => {
+                if !json_out && !sarif_out {
+                    eprintln!("Wrote {} baseline entry(ies) to {}", count, bpath.display());
+                }
+            }
+            Err(e) => {
+                eprintln!("forge-scan error: {e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if let Some(ref spath) = sarif_file {
+        match format_sarif_report(&report) {
+            Ok(sarif_str) => {
+                if let Some(parent) = spath.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            eprintln!("failed to create SARIF output directory: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                if let Err(e) = fs::write(spath, format!("{sarif_str}\n")) {
+                    eprintln!("failed to write SARIF file `{}`: {e}", spath.display());
+                    process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        }
+    }
+
+    if sarif_out {
+        match format_sarif_report(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                process::exit(1);
+            }
+        }
+    } else if json_out {
         match serde_json::to_string_pretty(&report) {
             Ok(s) => println!("{s}"),
             Err(e) => {

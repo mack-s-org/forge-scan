@@ -240,10 +240,24 @@ pub fn build_and_analyze_graph(
                         ),
                     };
 
+                    let all_eps_loopback = !rev_eps.is_empty()
+                        && rev_eps
+                            .iter()
+                            .all(|(ep_id, _)| analyses[nodes[*ep_id].file_idx].loopback_bind_host.is_some());
+                    let loopback_note = if all_eps_loopback {
+                        let host = analyses[nodes[rev_eps[0].0].file_idx]
+                            .loopback_bind_host
+                            .as_deref()
+                            .unwrap_or("127.0.0.1");
+                        format!(" All reachable listeners bind explicitly to loopback ({host}); downgraded from CRITICAL to HIGH.")
+                    } else {
+                        String::new()
+                    };
+
                     graph_findings.push(Finding {
                         rule_id: rule_id.to_string(),
                         title,
-                        severity: if !rev_eps.is_empty() {
+                        severity: if !rev_eps.is_empty() && !all_eps_loopback {
                             Severity::Critical
                         } else {
                             Severity::High
@@ -262,7 +276,7 @@ pub fn build_and_analyze_graph(
                             )
                         } else {
                             format!(
-                                "Critical {} sink `{}` is reachable from {} entrypoint(s) with zero Forge airlock mediation.",
+                                "Critical {} sink `{}` is reachable from {} entrypoint(s) with zero Forge airlock mediation.{loopback_note}",
                                 sm.category.label(),
                                 call.callee,
                                 rev_eps.len()
@@ -271,6 +285,7 @@ pub fn build_and_analyze_graph(
                         remediation: "Route this sink through an isolated `forge-relay` sidecar gated by a verified Forge kernel (`forge-scan init` generates the starter `forge.yaml`).".to_string(),
                         call_chain: chain,
                         sink_category: Some(sm.category),
+                        loopback_only: all_eps_loopback,
                     });
                 }
             }
@@ -279,6 +294,7 @@ pub fn build_and_analyze_graph(
 
     // 2. Entrypoint-Driven Forward Checks: Auth/IDOR, Webhook Idempotency, Paid-API Drain, AI Tool Blast Radius
     let mut ai_tools: Vec<AiToolBlast> = Vec::new();
+    let mut ep_findings: Vec<EntrypointFinding> = Vec::new();
 
     for (ep_id, ep_ref) in nodes.iter().enumerate() {
         let fa = &analyses[ep_ref.file_idx];
@@ -319,36 +335,65 @@ pub fn build_and_analyze_graph(
                     let (matched_code, snippet) = extract_snippet(source, f.start_line);
                     let mut chain = format_chain(&hit.chain, &nodes);
                     chain.push(format!("{} ({}:{})", hit.callee, hit.sink_file, hit.sink_line));
-                    graph_findings.push(Finding {
-                        rule_id: "AUTH_IDOR_WAYPOINT".to_string(),
-                        title: format!(
-                            "Mutating route `{}` reaches `{}` with no auth/tenant guard",
-                            if f.entrypoint_label.is_empty() {
-                                &f.name
-                            } else {
-                                &f.entrypoint_label
-                            },
-                            hit.callee
-                        ),
-                        severity: Severity::Critical,
-                        domain: hit.domain,
-                        file: fa.rel_path.clone(),
-                        line: f.start_line,
-                        matched_code,
-                        snippet,
-                        attack_vector: format!(
-                            "An unauthenticated or cross-tenant caller can hit this mutating endpoint and directly trigger `{}` (IDOR / unauthorized state mutation).",
-                            hit.callee
-                        ),
-                        rationale: format!(
-                            "Route handler `{}` reaches {} sink `{}` without any detected session/JWT/auth dependency or tenant ownership check.",
-                            f.name,
-                            hit.category.label(),
-                            hit.callee
-                        ),
-                        remediation: "Enforce authentication (`getUser`/`getSession`/`Depends(get_current_user)`) and explicit tenant ownership verification before reaching state-mutating sinks.".to_string(),
-                        call_chain: chain,
-                        sink_category: Some(hit.category),
+                    let ep_label = if f.entrypoint_label.is_empty() {
+                        &f.name
+                    } else {
+                        &f.entrypoint_label
+                    };
+                    let (severity, loopback_only, title, rationale) =
+                        if let Some(host) = fa.loopback_bind_host.as_deref() {
+                            (
+                                Severity::Medium,
+                                true,
+                                format!(
+                                    "Mutating route `{ep_label}` reaches `{}` with no auth/tenant guard [loopback: {host}]",
+                                    hit.callee
+                                ),
+                                format!(
+                                    "Route handler `{}` reaches {} sink `{}` without any detected session/JWT/auth dependency or tenant ownership check. Listener binds explicitly to loopback ({host}); downgraded from CRITICAL to MEDIUM because remote network callers cannot reach it directly.",
+                                    f.name,
+                                    hit.category.label(),
+                                    hit.callee
+                                ),
+                            )
+                        } else {
+                            (
+                                Severity::Critical,
+                                false,
+                                format!(
+                                    "Mutating route `{ep_label}` reaches `{}` with no auth/tenant guard",
+                                    hit.callee
+                                ),
+                                format!(
+                                    "Route handler `{}` reaches {} sink `{}` without any detected session/JWT/auth dependency or tenant ownership check.",
+                                    f.name,
+                                    hit.category.label(),
+                                    hit.callee
+                                ),
+                            )
+                        };
+                    ep_findings.push(EntrypointFinding {
+                        ep_node: ep_id,
+                        chain_nodes: hit.chain.clone(),
+                        finding: Finding {
+                            rule_id: "AUTH_IDOR_WAYPOINT".to_string(),
+                            title,
+                            severity,
+                            domain: hit.domain,
+                            file: fa.rel_path.clone(),
+                            line: f.start_line,
+                            matched_code,
+                            snippet,
+                            attack_vector: format!(
+                                "An unauthenticated or cross-tenant caller can hit this mutating endpoint and directly trigger `{}` (IDOR / unauthorized state mutation).",
+                                hit.callee
+                            ),
+                            rationale,
+                            remediation: "Enforce authentication (`getUser`/`getSession`/`Depends(get_current_user)`) and explicit tenant ownership verification before reaching state-mutating sinks.".to_string(),
+                            call_chain: chain,
+                            sink_category: Some(hit.category),
+                            loopback_only,
+                        },
                     });
                 }
             }
@@ -375,26 +420,31 @@ pub fn build_and_analyze_graph(
                     let (matched_code, snippet) = extract_snippet(source, f.start_line);
                     let mut chain = format_chain(&hit.chain, &nodes);
                     chain.push(format!("{} ({}:{})", hit.callee, hit.sink_file, hit.sink_line));
-                    graph_findings.push(Finding {
-                        rule_id: "WEBHOOK_MISSING_IDEMPOTENCY".to_string(),
-                        title: format!(
-                            "Webhook/worker `{}` mutates state via `{}` without event_id dedup",
-                            f.name, hit.callee
-                        ),
-                        severity: Severity::High,
-                        domain: DomainPack::CommerceLedger,
-                        file: fa.rel_path.clone(),
-                        line: f.start_line,
-                        matched_code,
-                        snippet,
-                        attack_vector: "Stripe, Twilio, SQS, and Kafka guarantee at-least-once delivery; duplicate webhook retries will re-execute this mutation (double credit, duplicate refund, or spam messages).".to_string(),
-                        rationale: format!(
-                            "Handler `{}` triggers non-upsert sink `{}` with no `event_id`/`tx_id`/`idempotency_key` deduplication guard on the call path.",
-                            f.name, hit.callee
-                        ),
-                        remediation: "Persist and atomically check `event.id` / `tx_id` (`INSERT ... ON CONFLICT DO NOTHING`) or route through a Forge idempotent finality cell (`TxFresh`).".to_string(),
-                        call_chain: chain,
-                        sink_category: Some(hit.category),
+                    ep_findings.push(EntrypointFinding {
+                        ep_node: ep_id,
+                        chain_nodes: hit.chain.clone(),
+                        finding: Finding {
+                            rule_id: "WEBHOOK_MISSING_IDEMPOTENCY".to_string(),
+                            title: format!(
+                                "Webhook/worker `{}` mutates state via `{}` without event_id dedup",
+                                f.name, hit.callee
+                            ),
+                            severity: Severity::High,
+                            domain: DomainPack::CommerceLedger,
+                            file: fa.rel_path.clone(),
+                            line: f.start_line,
+                            matched_code,
+                            snippet,
+                            attack_vector: "Stripe, Twilio, SQS, and Kafka guarantee at-least-once delivery; duplicate webhook retries will re-execute this mutation (double credit, duplicate refund, or spam messages).".to_string(),
+                            rationale: format!(
+                                "Handler `{}` triggers non-upsert sink `{}` with no `event_id`/`tx_id`/`idempotency_key` deduplication guard on the call path.",
+                                f.name, hit.callee
+                            ),
+                            remediation: "Persist and atomically check `event.id` / `tx_id` (`INSERT ... ON CONFLICT DO NOTHING`) or route through a Forge idempotent finality cell (`TxFresh`).".to_string(),
+                            call_chain: chain,
+                            sink_category: Some(hit.category),
+                            loopback_only: false,
+                        },
                     });
                 }
             }
@@ -419,29 +469,56 @@ pub fn build_and_analyze_graph(
                     let (matched_code, snippet) = extract_snippet(source, f.start_line);
                     let mut chain = format_chain(&hit.chain, &nodes);
                     chain.push(format!("{} ({}:{})", hit.callee, hit.sink_file, hit.sink_line));
-                    graph_findings.push(Finding {
-                        rule_id: "PAID_API_UNBOUNDED_DRAIN".to_string(),
-                        title: format!(
-                            "Route `{}` reaches metered API `{}` with no rate limit or token cap",
-                            f.name, hit.callee
-                        ),
-                        severity: Severity::High,
-                        domain: DomainPack::AiMcpAgent,
-                        file: fa.rel_path.clone(),
-                        line: f.start_line,
-                        matched_code,
-                        snippet,
-                        attack_vector: format!(
-                            "Automated callers can repeatedly hit `{}` to trigger unbounded `{}` billing (denial-of-wallet / SMS pumping / LLM token exhaustion).",
-                            f.name, hit.callee
-                        ),
-                        rationale: format!(
-                            "Endpoint `{}` invokes metered sink `{}` without any detected rate limiter, quota check, or `max_tokens` ceiling.",
-                            f.name, hit.callee
-                        ),
-                        remediation: "Attach per-user/IP rate limiting, explicit `max_tokens` ceilings, or a Forge quota guardrail cell.".to_string(),
-                        call_chain: chain,
-                        sink_category: Some(hit.category),
+                    let (severity, loopback_only, title, rationale) =
+                        if let Some(host) = fa.loopback_bind_host.as_deref() {
+                            (
+                                Severity::Low,
+                                true,
+                                format!(
+                                    "Route `{}` reaches metered API `{}` with no rate limit or token cap [loopback: {host}]",
+                                    f.name, hit.callee
+                                ),
+                                format!(
+                                    "Endpoint `{}` invokes metered sink `{}` without any detected rate limiter, quota check, or `max_tokens` ceiling. Listener binds explicitly to loopback ({host}); downgraded from HIGH to LOW.",
+                                    f.name, hit.callee
+                                ),
+                            )
+                        } else {
+                            (
+                                Severity::High,
+                                false,
+                                format!(
+                                    "Route `{}` reaches metered API `{}` with no rate limit or token cap",
+                                    f.name, hit.callee
+                                ),
+                                format!(
+                                    "Endpoint `{}` invokes metered sink `{}` without any detected rate limiter, quota check, or `max_tokens` ceiling.",
+                                    f.name, hit.callee
+                                ),
+                            )
+                        };
+                    ep_findings.push(EntrypointFinding {
+                        ep_node: ep_id,
+                        chain_nodes: hit.chain.clone(),
+                        finding: Finding {
+                            rule_id: "PAID_API_UNBOUNDED_DRAIN".to_string(),
+                            title,
+                            severity,
+                            domain: DomainPack::AiMcpAgent,
+                            file: fa.rel_path.clone(),
+                            line: f.start_line,
+                            matched_code,
+                            snippet,
+                            attack_vector: format!(
+                                "Automated callers can repeatedly hit `{}` to trigger unbounded `{}` billing (denial-of-wallet / SMS pumping / LLM token exhaustion).",
+                                f.name, hit.callee
+                            ),
+                            rationale,
+                            remediation: "Attach per-user/IP rate limiting, explicit `max_tokens` ceilings, or a Forge quota guardrail cell.".to_string(),
+                            call_chain: chain,
+                            sink_category: Some(hit.category),
+                            loopback_only,
+                        },
                     });
                 }
             }
@@ -498,33 +575,38 @@ pub fn build_and_analyze_graph(
                     } else {
                         Severity::High
                     };
-                    graph_findings.push(Finding {
-                        rule_id: "AI_TOOL_BLAST_RADIUS".to_string(),
-                        title: format!(
-                            "AI/MCP tool `{}` reaches unguarded {} sink `{}`",
-                            f.name,
-                            worst.category.label(),
-                            worst.callee
-                        ),
-                        severity: sev,
-                        domain: DomainPack::AiMcpAgent,
-                        file: fa.rel_path.clone(),
-                        line: f.start_line,
-                        matched_code,
-                        snippet,
-                        attack_vector: format!(
-                            "A prompt-injected or hallucinating agent can invoke tool `{}` to directly execute `{}` with attacker-steered parameters.",
-                            f.name, worst.callee
-                        ),
-                        rationale: format!(
-                            "Tool `{}` has an unmediated call path to `{}` (total reachable sinks: {}).",
-                            f.name,
-                            worst.callee,
-                            reachable.len()
-                        ),
-                        remediation: "Gate tool execution behind a deterministic Forge airlock kernel enforcing hard caps, allowlists, and human/policy approval.".to_string(),
-                        call_chain: chain,
-                        sink_category: Some(worst.category),
+                    ep_findings.push(EntrypointFinding {
+                        ep_node: ep_id,
+                        chain_nodes: worst.chain.clone(),
+                        finding: Finding {
+                            rule_id: "AI_TOOL_BLAST_RADIUS".to_string(),
+                            title: format!(
+                                "AI/MCP tool `{}` reaches unguarded {} sink `{}`",
+                                f.name,
+                                worst.category.label(),
+                                worst.callee
+                            ),
+                            severity: sev,
+                            domain: DomainPack::AiMcpAgent,
+                            file: fa.rel_path.clone(),
+                            line: f.start_line,
+                            matched_code,
+                            snippet,
+                            attack_vector: format!(
+                                "A prompt-injected or hallucinating agent can invoke tool `{}` to directly execute `{}` with attacker-steered parameters.",
+                                f.name, worst.callee
+                            ),
+                            rationale: format!(
+                                "Tool `{}` has an unmediated call path to `{}` (total reachable sinks: {}).",
+                                f.name,
+                                worst.callee,
+                                reachable.len()
+                            ),
+                            remediation: "Gate tool execution behind a deterministic Forge airlock kernel enforcing hard caps, allowlists, and human/policy approval.".to_string(),
+                            call_chain: chain,
+                            sink_category: Some(worst.category),
+                            loopback_only: false,
+                        },
                     });
                 }
             }
@@ -562,11 +644,16 @@ pub fn build_and_analyze_graph(
                         remediation: "Validate and clamp all numeric/resource tool inputs explicitly (e.g., `0 < amount <= MAX_LIMIT`, path allowlist) or verify them inside a Forge guardrail kernel.".to_string(),
                         call_chain: vec![format!("{} ({}:{})", f.name, fa.rel_path, f.start_line)],
                         sink_category: None,
+                        loopback_only: false,
                     });
                 }
             }
         }
     }
+
+    // Collapse subsumed inner entrypoint hops (emit only the outermost entrypoint chain for the same rule)
+    let collapsed_ep_findings = collapse_subsumed_entrypoint_findings(ep_findings);
+    graph_findings.extend(collapsed_ep_findings);
 
     // 3. Compute exact Verified Sink Coverage %
     let total_critical_sinks = sinks.len();
@@ -654,7 +741,7 @@ fn trace_back_to_entrypoints(
             forward_path.reverse();
             found.push((curr, forward_path));
         }
-        if path.len() >= 6 {
+        if path.len() >= 8 {
             continue;
         }
         for &caller in &rev[curr] {
@@ -665,7 +752,68 @@ fn trace_back_to_entrypoints(
             }
         }
     }
-    (found, any_forge)
+    let collapsed = collapse_subsumed_rev_entrypoints(found, nodes);
+    (collapsed, any_forge)
+}
+
+struct EntrypointFinding {
+    ep_node: usize,
+    chain_nodes: Vec<usize>,
+    finding: Finding,
+}
+
+fn collapse_subsumed_entrypoint_findings(items: Vec<EntrypointFinding>) -> Vec<Finding> {
+    let mut keep = Vec::with_capacity(items.len());
+    for (idx, cand) in items.iter().enumerate() {
+        let subsumed = items.iter().enumerate().any(|(oidx, outer)| {
+            if oidx == idx
+                || outer.ep_node == cand.ep_node
+                || outer.finding.rule_id != cand.finding.rule_id
+            {
+                return false;
+            }
+            if !outer.chain_nodes.contains(&cand.ep_node) {
+                return false;
+            }
+            outer.chain_nodes.len() > cand.chain_nodes.len()
+                || (outer.chain_nodes.len() == cand.chain_nodes.len()
+                    && (&outer.finding.file, outer.finding.line)
+                        < (&cand.finding.file, cand.finding.line))
+        });
+        if !subsumed {
+            keep.push(cand.finding.clone());
+        }
+    }
+    keep
+}
+
+fn collapse_subsumed_rev_entrypoints(
+    found: Vec<(usize, Vec<usize>)>,
+    nodes: &[FnNodeRef],
+) -> Vec<(usize, Vec<usize>)> {
+    let mut kept: Vec<(usize, Vec<usize>)> = found
+        .iter()
+        .enumerate()
+        .filter(|(idx, (ep_id, path))| {
+            !found.iter().enumerate().any(|(oidx, (other_ep, other_path))| {
+                if oidx == *idx || other_ep == ep_id || !other_path.contains(ep_id) {
+                    return false;
+                }
+                other_path.len() > path.len()
+                    || (other_path.len() == path.len()
+                        && (&nodes[*other_ep].file_path, nodes[*other_ep].start_line)
+                            < (&nodes[*ep_id].file_path, nodes[*ep_id].start_line))
+            })
+        })
+        .map(|(_, item)| item.clone())
+        .collect();
+    kept.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| nodes[a.0].file_path.cmp(&nodes[b.0].file_path))
+            .then_with(|| nodes[a.0].start_line.cmp(&nodes[b.0].start_line))
+    });
+    kept
 }
 
 struct ReachableSinkHit {
@@ -729,7 +877,7 @@ fn trace_forward_sinks(
             }
         }
 
-        if path.len() >= 6 {
+        if path.len() >= 8 {
             continue;
         }
         for &callee in &fwd[curr] {

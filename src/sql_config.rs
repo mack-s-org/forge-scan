@@ -202,6 +202,7 @@ pub fn analyze_sql_and_configs(
                         remediation: "Set public = false and issue short-lived signed URLs or enforce storage.objects RLS policies scoped to auth.uid().".to_string(),
                         call_chain: Vec::new(),
                         sink_category: Some(SinkCategory::DbMutation),
+                        loopback_only: false,
                     });
                 }
 
@@ -245,6 +246,7 @@ pub fn analyze_sql_and_configs(
                                 remediation: "Add an explicit WHERE predicate scoped to tenant/primary key, or wrap destructive migrations in a reviewed transaction.".to_string(),
                                 call_chain: Vec::new(),
                                 sink_category: Some(SinkCategory::DbMutation),
+                                loopback_only: false,
                             });
                         }
                     }
@@ -301,6 +303,7 @@ pub fn analyze_sql_and_configs(
                     ),
                     call_chain: Vec::new(),
                     sink_category: Some(SinkCategory::DbMutation),
+                    loopback_only: false,
                 });
             }
         }
@@ -357,6 +360,7 @@ fn analyze_env_file(rel_path: &str, content: &str, findings: &mut Vec<Finding>) 
                 remediation: "Remove the public prefix, rotate the secret, and keep privileged keys exclusively inside server/forge-relay processes.".to_string(),
                 call_chain: Vec::new(),
                 sink_category: None,
+                loopback_only: false,
             });
             continue;
         }
@@ -383,6 +387,7 @@ fn analyze_env_file(rel_path: &str, content: &str, findings: &mut Vec<Finding>) 
                 remediation: "Rotate the exposed credential immediately, remove it from git history, and inject secrets only into isolated forge-relay/runtime vaults.".to_string(),
                 call_chain: Vec::new(),
                 sink_category: None,
+                loopback_only: false,
             });
         }
     }
@@ -433,6 +438,7 @@ fn analyze_dockerfile(
                             remediation: "Use BuildKit `--mount=type=secret` at build time and inject runtime secrets only into isolated sidecars/forge-relay.".to_string(),
                             call_chain: Vec::new(),
                             sink_category: None,
+                            loopback_only: false,
                         });
                     }
                 }
@@ -469,6 +475,7 @@ fn analyze_compose(
                 remediation: "Drop `privileged: true`, grant only minimal Linux capabilities, and isolate hardware/device I/O in a verified forge-relay sidecar.".to_string(),
                 call_chain: Vec::new(),
                 sink_category: Some(SinkCategory::HardwareActuator),
+                loopback_only: false,
             });
         }
         for dev in &catalog.secrets.device_paths {
@@ -488,6 +495,7 @@ fn analyze_compose(
                     remediation: "Bind hardware devices exclusively to an isolated forge-relay / actuator controller sidecar that verifies signed Forge batons.".to_string(),
                     call_chain: Vec::new(),
                     sink_category: Some(SinkCategory::HardwareActuator),
+                    loopback_only: false,
                 });
                 break;
             }

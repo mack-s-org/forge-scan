@@ -4,6 +4,9 @@ use crate::graph::build_and_analyze_graph;
 use crate::model::{
     DomainPack, Finding, Language, ScanReport, Severity, SinkCatalog,
 };
+use crate::reporting::{
+    finding_fingerprint, is_finding_inline_suppressed, load_baseline_fingerprints,
+};
 use crate::sql_config::{analyze_sql_and_configs, SqlConfigInput};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -22,6 +25,7 @@ pub struct ScanOptions {
     pub include_tests: bool,
     pub rules_override: Option<PathBuf>,
     pub max_findings: Option<usize>,
+    pub baseline_path: Option<PathBuf>,
 }
 
 impl ScanOptions {
@@ -32,6 +36,7 @@ impl ScanOptions {
             include_tests: false,
             rules_override: None,
             max_findings: None,
+            baseline_path: None,
         }
     }
 }
@@ -143,6 +148,33 @@ pub fn scan_repo(opts: &ScanOptions) -> Result<ScanReport, String> {
     let mut dedup_seen: HashSet<(String, String, usize)> = HashSet::new();
     all_findings.retain(|f| dedup_seen.insert((f.rule_id.clone(), f.file.clone(), f.line)));
 
+    // Apply auditable inline `forge-ignore: RULE_ID` suppressions
+    let mut suppressed_count = 0usize;
+    all_findings.retain(|f| {
+        if let Some(src) = sources_by_path.get(&f.file) {
+            if is_finding_inline_suppressed(src, f.line, &f.rule_id) {
+                suppressed_count += 1;
+                return false;
+            }
+        }
+        true
+    });
+
+    // Apply optional baseline filtering so `--strict` blocks only newly introduced regressions
+    let mut baselined_count = 0usize;
+    if let Some(ref bpath) = opts.baseline_path {
+        let baseline_fps = load_baseline_fingerprints(bpath)?;
+        all_findings.retain(|f| {
+            let fp = finding_fingerprint(f);
+            if baseline_fps.contains(&fp) {
+                baselined_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     all_findings.sort_by(|a, b| {
         a.severity
             .cmp(&b.severity)
@@ -184,6 +216,8 @@ pub fn scan_repo(opts: &ScanOptions) -> Result<ScanReport, String> {
         sinks,
         findings: all_findings,
         summary_by_severity,
+        suppressed_count,
+        baselined_count,
     })
 }
 
@@ -386,8 +420,20 @@ pub fn format_text_report(report: &ScanReport) -> String {
         report.coverage.ai_tools_discovered,
         report.coverage.ai_tools_reaching_sinks,
     ));
+    let mut filter_notes = Vec::new();
+    if report.suppressed_count > 0 {
+        filter_notes.push(format!("suppressed={}", report.suppressed_count));
+    }
+    if report.baselined_count > 0 {
+        filter_notes.push(format!("baselined={}", report.baselined_count));
+    }
+    let filter_suffix = if filter_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" | {}", filter_notes.join(", "))
+    };
     out.push_str(&format!(
-        "Findings: {} total (critical={}, high={}, medium={}, low={})\n",
+        "Findings: {} total (critical={}, high={}, medium={}, low={}){filter_suffix}\n",
         report.findings.len(),
         report.summary_by_severity.get("critical").copied().unwrap_or(0),
         report.summary_by_severity.get("high").copied().unwrap_or(0),

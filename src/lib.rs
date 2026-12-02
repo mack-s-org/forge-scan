@@ -5,6 +5,7 @@ pub mod fuzz;
 pub mod graph;
 pub mod init_spec;
 pub mod model;
+pub mod reporting;
 pub mod sample_receipt;
 pub mod scanner;
 pub mod sql_config;

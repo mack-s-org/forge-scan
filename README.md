@@ -33,6 +33,9 @@ gh attestation verify ~/.local/bin/forge-scan -R mack-s-org/forge-scan
 forge-scan scan .
 forge-scan scan . --diff --strict
 forge-scan scan . --json
+forge-scan scan . --sarif-out forge-scan.sarif
+forge-scan scan . --write-baseline .forge-baseline.json
+forge-scan scan . --baseline .forge-baseline.json --strict
 
 # 2. White-box boundary, schema-aware & 20-worker barrier race fuzzing (loopback only)
 forge-scan fuzz . --workers 20 --url http://127.0.0.1:8000/withdraw
@@ -70,7 +73,8 @@ cp ~/.local/share/forge-scan/plugins/hooks/pre-commit .git/hooks/pre-commit && c
 
 - [src/ast_extract.rs](src/ast_extract.rs) — `tree-sitter` polyglot call-site, `args[0]` SQLi, raw `node:http`/`Bun`/`Deno` entrypoints, Postgres/S3/AI HTTP sinks, and AI/MCP tool extraction.
 - [src/sql_config.rs](src/sql_config.rs) — SQL schema, `.env*`, and `Dockerfile`/`docker-compose` auditing.
-- [src/graph.rs](src/graph.rs) — Deterministic sink-first reverse call graph and cross-file entrypoint reachability.
+- [src/graph.rs](src/graph.rs) — Deterministic sink-first reverse call graph, outermost hop collapsing, loopback-only listener awareness, and cross-file entrypoint reachability.
+- [src/reporting.rs](src/reporting.rs) — OASIS SARIF 2.1.0 export, line-shift-stable baseline diffing (`--baseline` / `--write-baseline`), and auditable inline `forge-ignore` suppressions.
 - [src/whitebox.rs](src/whitebox.rs) — `tree-sitter` branch constant (`C-1/C/C+1`) & literal extraction, Pydantic/Zod/TS interface schemas, and loopback OpenAPI discovery.
 - [src/fuzz.rs](src/fuzz.rs) — Isolated real-execution boundary, FastAPI `TestClient`, barrier race fuzzer, and delta-debugging `curl` reproducer shrinker.
 - [src/blueprint.rs](src/blueprint.rs) — `<5 ms` big-int Kirchhoff conservation, Tarjan SCC cycle check, bounded BFS 3-step counterexamples, and 15-trap `verify-verifier`.

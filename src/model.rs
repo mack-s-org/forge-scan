@@ -235,6 +235,8 @@ pub struct Finding {
     pub call_chain: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sink_category: Option<SinkCategory>,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub loopback_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +276,10 @@ pub struct CoverageMetrics {
     pub ai_tools_reaching_sinks: usize,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
     pub scanner: String,
@@ -289,6 +295,10 @@ pub struct ScanReport {
     pub sinks: Vec<SinkRecord>,
     pub findings: Vec<Finding>,
     pub summary_by_severity: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub suppressed_count: usize,
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub baselined_count: usize,
 }
 
 /// Extract a 3-line verbatim snippet centered around `line` (1-based).

@@ -13,6 +13,14 @@ inputs:
     description: 'Scan only files changed against git base'
     required: false
     default: 'false'
+  baseline:
+    description: 'Optional path to a .forge-baseline.json file to suppress legacy findings'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Optional output path for SARIF 2.1.0 results (for GitHub Code Scanning upload-sarif)'
+    required: false
+    default: ''
   version:
     description: 'forge-scan release version tag to install (default: latest)'
     required: false
@@ -33,4 +41,6 @@ runs:
         ARGS=("scan" "${{ inputs.path }}")
         if [ "${{ inputs.strict }}" = "true" ]; then ARGS+=("--strict"); fi
         if [ "${{ inputs.diff }}" = "true" ]; then ARGS+=("--diff"); fi
+        if [ -n "${{ inputs.baseline }}" ]; then ARGS+=("--baseline" "${{ inputs.baseline }}"); fi
+        if [ -n "${{ inputs.sarif-file }}" ]; then ARGS+=("--sarif-out" "${{ inputs.sarif-file }}"); fi
         "$HOME/.local/bin/forge-scan" "${ARGS[@]}"

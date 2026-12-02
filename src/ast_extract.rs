@@ -71,6 +71,7 @@ pub struct FileAnalysis {
     pub has_file_auth_guard: bool,
     pub has_file_rate_limit: bool,
     pub has_file_forge_wrapper: bool,
+    pub loopback_bind_host: Option<String>,
     pub functions: Vec<FunctionInfo>,
     pub local_findings: Vec<Finding>,
 }
@@ -175,6 +176,7 @@ pub fn analyze_code_file(
 
     // File-level CORS wildcard + credentials check
     check_cors_wildcard_credentials(root, bytes, source, rel_path, &mut local_findings);
+    let loopback_bind_host = detect_file_loopback_binding(root, bytes, lang);
 
     Some(FileAnalysis {
         rel_path: rel_path.to_string(),
@@ -186,6 +188,7 @@ pub fn analyze_code_file(
         has_file_auth_guard,
         has_file_rate_limit,
         has_file_forge_wrapper,
+        loopback_bind_host,
         functions,
         local_findings,
     })
@@ -700,6 +703,7 @@ fn analyze_function_node(
             remediation: "Separate untrusted data retrieval from privileged tool execution, validate tool intents through a Forge airlock kernel, and enforce hard numeric/resource bounds outside the LLM.".to_string(),
             call_chain: vec![format!("{name} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::PaidLlmApi),
+            loopback_only: false,
         });
     }
 
@@ -772,6 +776,7 @@ fn analyze_function_node(
                     ),
                     call_chain: vec![format!("{name} ({rel_path}:{})", env_acc.line)],
                     sink_category: None,
+                    loopback_only: false,
                 });
             }
         }
@@ -800,6 +805,7 @@ fn analyze_function_node(
                 remediation: "Isolate serial/CAN/GPIO device ownership inside a verified forge-relay process gated by a formally verified safety kernel.".to_string(),
                 call_chain: vec![format!("{name} ({rel_path}:{line})")],
                 sink_category: Some(SinkCategory::HardwareActuator),
+                loopback_only: false,
             });
         }
     }
@@ -915,6 +921,7 @@ fn extract_module_scope(
                         ),
                         call_chain: vec![format!("<module> ({rel_path}:{})", env_acc.line)],
                         sink_category: None,
+                        loopback_only: false,
                     });
                 }
             }
@@ -1134,6 +1141,7 @@ fn walk_body_ast(
                     remediation: "Propagate the error, trigger compensating rollback/saga abort, or emit a structured failure with retry/dead-letter handling.".to_string(),
                     call_chain: vec![format!("{} ({rel_path}:{})", sink_call.callee, sink_call.line)],
                     sink_category: sink_call.sink_match.as_ref().map(|m| m.category),
+                    loopback_only: false,
                 });
             }
         }
@@ -1280,6 +1288,7 @@ fn inspect_ast_node(
                 remediation: "Handle the rejection explicitly, log with correlation ID, and execute rollback/compensation.".to_string(),
                 call_chain: vec![format!(".catch ({rel_path}:{line})")],
                 sink_category: None,
+                loopback_only: false,
             });
         }
     }
@@ -1302,6 +1311,7 @@ fn inspect_ast_node(
             remediation: "Create private buckets (`public: false`) and serve authorized files with short-lived signed URLs.".to_string(),
             call_chain: vec![format!("{raw_callee} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::DbMutation),
+            loopback_only: false,
         });
     }
 
@@ -2257,6 +2267,7 @@ fn check_injection_call(
             remediation: "Pass an explicit argument array without `shell=True` (`subprocess.run([cmd, arg], shell=False)` / `execFileSync`) and allowlist command arguments.".to_string(),
             call_chain: vec![format!("{callee} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::DynamicEscape),
+            loopback_only: false,
         });
     }
 
@@ -2292,6 +2303,7 @@ fn check_injection_call(
             },
             call_chain: vec![format!("{callee} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::DynamicEscape),
+            loopback_only: false,
         });
     }
 
@@ -2325,6 +2337,7 @@ fn check_injection_call(
             remediation: "Replace dynamic evaluation with a declarative lookup table, safe expression parser (`ast.literal_eval`), or verified state machine.".to_string(),
             call_chain: vec![format!("{callee} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::DynamicEscape),
+            loopback_only: false,
         });
     }
 
@@ -2362,6 +2375,7 @@ fn check_injection_call(
             remediation: "Use parameterized prepared statements (`$1`, `?`, `:param`, or Prisma `$queryRaw` tagged templates) for all dynamic values.".to_string(),
             call_chain: vec![format!("{callee} ({rel_path}:{line})")],
             sink_category: Some(SinkCategory::DbMutation),
+            loopback_only: false,
         });
     }
 }
@@ -2577,6 +2591,7 @@ fn check_missing_http_timeouts(
                 remediation: "Set an explicit bounded timeout (e.g. `timeout=10`, `AbortSignal.timeout(10_000)`, or `http.Client{Timeout: 10 * time.Second}`).".to_string(),
                 call_chain: vec![format!("{} ({rel_path}:{})", call.callee, call.line)],
                 sink_category: None,
+                loopback_only: false,
             });
         }
     }
@@ -2671,6 +2686,7 @@ fn check_toctou_race(
         remediation: "Acquire an atomic row lock (`SELECT ... FOR UPDATE`), execute a conditional atomic `UPDATE ... WHERE balance >= $amount`, or reserve capacity through a Forge `OpHold` cell.".to_string(),
         call_chain: vec![format!("{fn_name} -> {} ({rel_path}:{})", wcall.callee, wcall.line)],
         sink_category: Some(SinkCategory::DbMutation),
+        loopback_only: false,
     });
 }
 
@@ -2767,6 +2783,7 @@ fn walk_float_ops(
                     remediation: "Represent money in integer minor units (cents/u64) or `Decimal`/`BigInt`, and dosages in integer micrograms/microliters.".to_string(),
                     call_chain: Vec::new(),
                     sink_category: None,
+                    loopback_only: false,
                 });
             }
         }
@@ -2943,6 +2960,7 @@ fn check_cors_wildcard_credentials(
                 remediation: "Replace `*` with an explicit allowlist of trusted production origins.".to_string(),
                 call_chain: Vec::new(),
                 sink_category: None,
+                loopback_only: false,
             });
             break;
         }
@@ -3021,4 +3039,292 @@ fn has_ast_kind(node: Node<'_>, target: &str) -> bool {
 
 pub fn contains_any_symbol(haystack: &str, symbols: &[String]) -> bool {
     symbols.iter().any(|sym| haystack.contains(sym.as_str()))
+}
+
+#[derive(Default)]
+struct LoopbackScanState {
+    loopback_host: Option<String>,
+    has_exposed_bind: bool,
+}
+
+/// Detect whether every server listener/bind call in a file binds explicitly to loopback
+/// (`127.0.0.1`, `localhost`, or `::1`). Fail-closed: if any bind omits a host, uses a
+/// dynamic host variable, or binds `0.0.0.0`/`::`, returns `None`.
+fn detect_file_loopback_binding(root: Node<'_>, bytes: &[u8], lang: Language) -> Option<String> {
+    let mut state = LoopbackScanState::default();
+    walk_loopback_bindings(root, bytes, lang, &mut state);
+    if !state.has_exposed_bind {
+        state.loopback_host
+    } else {
+        None
+    }
+}
+
+fn walk_loopback_bindings(
+    node: Node<'_>,
+    bytes: &[u8],
+    lang: Language,
+    state: &mut LoopbackScanState,
+) {
+    let kind = node.kind();
+    let is_call = match lang {
+        Language::Python => kind == "call",
+        Language::TypeScript
+        | Language::Tsx
+        | Language::JavaScript
+        | Language::Jsx
+        | Language::Go
+        | Language::Rust => kind == "call_expression",
+        _ => false,
+    };
+
+    if is_call {
+        if let Some(func) = node.child_by_field_name("function") {
+            if let Some(args) = node.child_by_field_name("arguments") {
+                inspect_listener_bind_call(func, args, bytes, lang, state);
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_loopback_bindings(child, bytes, lang, state);
+    }
+}
+
+fn inspect_listener_bind_call(
+    func: Node<'_>,
+    args: Node<'_>,
+    bytes: &[u8],
+    lang: Language,
+    state: &mut LoopbackScanState,
+) {
+    match lang {
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            let prop_name = if func.kind() == "member_expression" {
+                func.child_by_field_name("property")
+                    .map(|p| node_text(p, bytes))
+                    .unwrap_or("")
+            } else {
+                ""
+            };
+            let full_callee = normalize_callee(node_text(func, bytes));
+            let is_listen = prop_name == "listen";
+            let is_serve = full_callee == "Bun.serve" || full_callee == "Deno.serve";
+            if !is_listen && !is_serve {
+                return;
+            }
+            // Ignore non-server `.listen("pg_channel")` where only 1 non-numeric string arg exists
+            // unless it looks like a host/path bind or serve call.
+            let mut found_host: Option<String> = None;
+            let mut cursor = args.walk();
+            for child in args.named_children(&mut cursor) {
+                if matches!(
+                    child.kind(),
+                    "arrow_function" | "function_expression" | "function"
+                ) {
+                    continue;
+                }
+                if let Some(h) = extract_js_loopback_arg(child, bytes) {
+                    found_host = Some(h);
+                    break;
+                }
+            }
+            if let Some(h) = found_host {
+                if state.loopback_host.is_none() {
+                    state.loopback_host = Some(h);
+                }
+            } else {
+                state.has_exposed_bind = true;
+            }
+        }
+        Language::Python => {
+            let full_callee = normalize_callee(node_text(func, bytes));
+            let tail = full_callee.rsplit('.').next().unwrap_or(&full_callee);
+            let is_py_bind = matches!(
+                full_callee.as_str(),
+                "uvicorn.run"
+                    | "hypercorn.run"
+                    | "waitress.serve"
+                    | "app.run"
+                    | "socketio.run"
+                    | "socketserver.TCPServer"
+                    | "socketserver.ThreadingTCPServer"
+            ) || matches!(tail, "HTTPServer" | "ThreadingHTTPServer");
+            if !is_py_bind {
+                return;
+            }
+            let mut found_host: Option<String> = None;
+            let mut cursor = args.walk();
+            for child in args.named_children(&mut cursor) {
+                if child.kind() == "keyword_argument" {
+                    let k = child
+                        .child_by_field_name("name")
+                        .map(|n| node_text(n, bytes))
+                        .unwrap_or("");
+                    if matches!(k, "host" | "hostname" | "listen" | "bind") {
+                        if let Some(v) = child.child_by_field_name("value") {
+                            if let Some(h) = classify_loopback_host_literal(node_text(v, bytes)) {
+                                found_host = Some(h);
+                                break;
+                            }
+                        }
+                    }
+                } else if child.kind() == "tuple" {
+                    if let Some(first) = child.named_child(0) {
+                        if let Some(h) = classify_loopback_host_literal(node_text(first, bytes)) {
+                            found_host = Some(h);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(h) = found_host {
+                if state.loopback_host.is_none() {
+                    state.loopback_host = Some(h);
+                }
+            } else {
+                state.has_exposed_bind = true;
+            }
+        }
+        Language::Go => {
+            let full_callee = normalize_callee(node_text(func, bytes));
+            let tail = full_callee.rsplit('.').next().unwrap_or(&full_callee);
+            let is_go_bind = matches!(
+                tail,
+                "ListenAndServe" | "ListenAndServeTLS" | "Listen"
+            ) && (full_callee.contains("http.")
+                || full_callee.contains("net.")
+                || full_callee.contains("app.")
+                || full_callee.contains("server."));
+            if !is_go_bind {
+                return;
+            }
+            let mut found_host: Option<String> = None;
+            let mut cursor = args.walk();
+            for child in args.named_children(&mut cursor) {
+                if let Some(h) = classify_loopback_host_literal(node_text(child, bytes)) {
+                    found_host = Some(h);
+                    break;
+                }
+            }
+            if let Some(h) = found_host {
+                if state.loopback_host.is_none() {
+                    state.loopback_host = Some(h);
+                }
+            } else {
+                state.has_exposed_bind = true;
+            }
+        }
+        Language::Rust => {
+            let full_callee = normalize_callee(node_text(func, bytes));
+            let is_rust_bind = full_callee.contains("TcpListener::bind")
+                || full_callee.contains("HttpServer::bind")
+                || full_callee.ends_with(".bind");
+            if !is_rust_bind {
+                return;
+            }
+            let args_raw = node_text(args, bytes);
+            // Ignore SQL `.bind(param)` calls that aren't network socket binds
+            if full_callee.ends_with(".bind")
+                && !full_callee.contains("HttpServer")
+                && !full_callee.contains("Server")
+                && !args_raw.contains("127.0.0.1")
+                && !args_raw.contains("0.0.0.0")
+                && !args_raw.contains("localhost")
+                && !args_raw.contains("LOCALHOST")
+                && !args_raw.contains("UNSPECIFIED")
+                && !args_raw.contains("::1")
+            {
+                return;
+            }
+            if args_raw.contains("Ipv4Addr::LOCALHOST")
+                || args_raw.contains("Ipv6Addr::LOCALHOST")
+                || args_raw.contains("[127, 0, 0, 1]")
+            {
+                if state.loopback_host.is_none() {
+                    state.loopback_host = Some("127.0.0.1".to_string());
+                }
+                return;
+            }
+            let mut found_host: Option<String> = None;
+            let mut cursor = args.walk();
+            for child in args.named_children(&mut cursor) {
+                if let Some(h) = classify_loopback_host_literal(node_text(child, bytes)) {
+                    found_host = Some(h);
+                    break;
+                }
+                if child.kind() == "tuple_expression" {
+                    if let Some(first) = child.named_child(0) {
+                        if let Some(h) = classify_loopback_host_literal(node_text(first, bytes)) {
+                            found_host = Some(h);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(h) = found_host {
+                if state.loopback_host.is_none() {
+                    state.loopback_host = Some(h);
+                }
+            } else {
+                state.has_exposed_bind = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_js_loopback_arg(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    match node.kind() {
+        "string" | "template_string" => classify_loopback_host_literal(node_text(node, bytes)),
+        "object" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "pair" {
+                    let key = child
+                        .child_by_field_name("key")
+                        .map(|k| {
+                            node_text(k, bytes)
+                                .trim()
+                                .trim_matches('"')
+                                .trim_matches('\'')
+                        })
+                        .unwrap_or("");
+                    if matches!(key, "host" | "hostname" | "addr" | "address") {
+                        if let Some(val) = child.child_by_field_name("value") {
+                            if let Some(h) = classify_loopback_host_literal(node_text(val, bytes)) {
+                                return Some(h);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn classify_loopback_host_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 {
+        return None;
+    }
+    let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        || (trimmed.starts_with('`') && trimmed.ends_with('`'));
+    if !quoted {
+        return None;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+    if inner == "127.0.0.1" || inner.starts_with("127.0.0.1:") {
+        Some("127.0.0.1".to_string())
+    } else if inner == "localhost" || inner.starts_with("localhost:") {
+        Some("localhost".to_string())
+    } else if inner == "::1" || inner == "[::1]" || inner.starts_with("[::1]:") {
+        Some("::1".to_string())
+    } else {
+        None
+    }
 }
